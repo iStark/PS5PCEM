@@ -12,7 +12,7 @@ pub const Cmask = @import("cmask.zig").Cmask;
 pub fn colorLayout(target: gpu.resources.ColorTarget) !gpu.SurfaceLayout {
     _ = try colorFormat(target);
     if (target.resource_type == 2 and (target.depth == 0 or target.depth > 2048 or
-        target.width > 2048 or target.height > 2048 or target.last_array_slice + @as(u32, 1) < target.depth or
+        target.last_array_slice + @as(u32, 1) < target.depth or
         target.base_array_slice != 0 or target.maximum_mip != 0 or target.mip_level != 0))
         return error.UnsupportedRenderTargetLayout;
     if (target.component_swap > 1 or
@@ -22,7 +22,7 @@ pub fn colorLayout(target: gpu.resources.ColorTarget) !gpu.SurfaceLayout {
         // DCC publication for subresources needs its own metadata view. The
         // plain-color path can preserve all neighboring mip/slice bytes.
         (target.dcc_enabled and (target.maximum_mip != 0 or target.base_array_slice != 0)) or
-        (target.dcc_enabled and target.dcc_address == 0) or target.fmask_compression or
+        target.fmask_compression or
         target.force_destination_alpha_one) return error.UnsupportedRenderTargetLayout;
     const layout = try gpu.SurfaceLayout.fromColorTarget(target);
     try validate(layout, target.address);
@@ -60,8 +60,11 @@ pub fn colorFormat(target: gpu.resources.ColorTarget) !u32 {
 }
 
 /// DCC keys accompany the colour layout; null for an uncompressed target.
+/// A target with dcc_enabled set but no metadata address was never
+/// compressed — there is nothing to resolve, so it is treated as plain
+/// texels rather than rejected outright.
 pub fn colorDcc(target: gpu.resources.ColorTarget) ?Dcc {
-    if (!target.dcc_enabled) return null;
+    if (!target.dcc_enabled or target.dcc_address == 0) return null;
     // Only the formats colorFormat admits reach here; their tiled texel width
     // is what a fast-clear must repeat.
     const bytes_per_texel: u8 = switch (target.format) {
@@ -788,7 +791,9 @@ test "color layout derives tiled and absent linear pitches without accepting com
     target.pitch = 72;
     try std.testing.expectEqual(@as(u32, 72), (try colorLayout(target)).row_pitch_elements);
     target.dcc_enabled = true;
-    try std.testing.expectError(error.UnsupportedRenderTargetLayout, colorLayout(target));
+    // DCC enabled with no metadata address is treated as uncompressed.
+    _ = try colorLayout(target);
+    try std.testing.expect(colorDcc(target) == null);
     target.dcc_address = 0x900000;
     target.clear_words = .{ 0x11223344, 0 };
     _ = try colorLayout(target);

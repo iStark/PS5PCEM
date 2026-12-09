@@ -303,12 +303,17 @@ const Profile = struct {
 /// backend has an equivalent completed-frame fallback; D3D12 otherwise shows
 /// the untouched (all-zero) scanout. Pixels are copied at writeback time so a
 /// later draw cannot overwrite the cached frame before presentation.
+///
+/// The slot keeps the best-scoring (most color-varied) recent target rather
+/// than the latest write: a title that renders a scene and then clears the
+/// same target to a placeholder gray must not lose the scene to the clear.
 const FallbackFrame = struct {
     address: u64 = 0,
     width: u32 = 0,
     height: u32 = 0,
     format: u32 = 0,
     sequence: u64 = 0,
+    score: u32 = 0,
     pixels: []u8 = &.{},
 };
 
@@ -1322,6 +1327,34 @@ pub const Renderer = struct {
         return count;
     }
 
+    /// Cheap single-pass measure of color variation (integer variance of
+    /// approximate luminance). A uniform clear - including a gray dither
+    /// around 162-179 - scores near zero; an actual scene scores much higher.
+    /// Used so a placeholder clear cannot displace a cached scene frame from
+    /// the scanout fallback.
+    fn sceneScore(pixels: []const u8) u32 {
+        var sum: u64 = 0;
+        var sum2: u64 = 0;
+        var count: u64 = 0;
+        var offset: usize = 0;
+        while (offset + 4 <= pixels.len) : (offset += 4) {
+            const r = pixels[offset];
+            const g = pixels[offset + 1];
+            const b = pixels[offset + 2];
+            // Approximate luminance in 0..255.
+            const lum: u64 = (@as(u64, r) * 77 + @as(u64, g) * 150 + @as(u64, b) * 29) >> 8;
+            sum += lum;
+            sum2 += lum * lum;
+            count += 1;
+        }
+        if (count == 0) return 0;
+        // Integer variance proportional to E[x^2] - E[x]^2.
+        const mean_sq = sum2 / count;
+        const mean = sum / count;
+        const variance = mean_sq - mean * mean;
+        return @truncate(variance);
+    }
+
     fn halfToByte(bits: u16) u8 {
         const value: f32 = @floatCast(@as(f16, @bitCast(bits)));
         if (!std.math.isFinite(value)) return if (value > 0) 255 else 0;
@@ -1344,9 +1377,16 @@ pub const Renderer = struct {
         const words = pixels.len / 4;
         const nonblack = if (words == 0) 0 else nonblackRgbWords(pixels);
         if (words == 0 or nonblack * 1000 < words) return;
-        if (sequence < self.fallback_frame.sequence) return;
-        if (sequence == self.fallback_frame.sequence and self.fallback_frame.pixels.len != 0 and
-            format == 10 and (self.fallback_frame.format == 28 or self.fallback_frame.format == 29)) return;
+        const score = sceneScore(pixels);
+        const cached = &self.fallback_frame;
+        // A stale entry yields to anything newer. Otherwise an older frame
+        // never displaces a newer one, and a low-variance write (a placeholder
+        // gray clear/dither) never displaces a higher-variance scene frame.
+        const too_old = cached.pixels.len != 0 and cached.sequence + 4 < sequence;
+        if (cached.pixels.len != 0) {
+            if (!too_old and sequence < cached.sequence) return;
+            if (!too_old and score <= cached.score) return;
+        }
         const needed = pixels.len;
         if (self.fallback_frame.pixels.len != needed) {
             if (self.fallback_frame.pixels.len != 0) self.allocator.free(self.fallback_frame.pixels);
@@ -1358,6 +1398,7 @@ pub const Renderer = struct {
         self.fallback_frame.height = key.layout.height;
         self.fallback_frame.format = format;
         self.fallback_frame.sequence = sequence;
+        self.fallback_frame.score = score;
     }
 
     pub fn present(self: *Renderer, flip: gpu.state.Flip) !void {
@@ -1381,8 +1422,9 @@ pub const Renderer = struct {
         }
         // Some titles register a VideoOut buffer they never render into. The
         // registered slot then stays all-zero (not even opaque black) while the
-        // completed render target holds the visible frame. Use the most recent
-        // non-black target in that case, matching the Vulkan backend's fallback.
+        // completed render target holds the visible frame. Present the
+        // best-scored recent non-black target in that case, matching the
+        // Vulkan backend's fallback.
         const nonblack = nonblackRgbWords(pixels);
         const words = pixels.len / 4;
         var present_width = display.width;
