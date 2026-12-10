@@ -6857,8 +6857,9 @@ const Builder = struct {
             try self.source(try imageIntegerAddressOperand(inst, coordinate_components), .bits32)
         else
             try self.constant(.bits32, 0);
+        const value_type = if (binding.multi_texel_format) |format| storageImageValueType(format) else .float32;
         try self.emit(&self.body, 95, &.{
-            self.vector4_type,
+            try self.ensureVec4(value_type),
             texel,
             image,
             coordinates,
@@ -6871,12 +6872,8 @@ const Builder = struct {
             const bit = @as(u4, 1) << @intCast(component);
             if (inst.data_mask & bit == 0) continue;
             const value = self.id();
-            try self.emit(&self.body, 81, &.{ self.float_type, value, texel, @intCast(component) });
-            try self.imageResultComponent(
-                inst,
-                destination_index,
-                .{ .id = value, .value_type = .float32 },
-            );
+            try self.emit(&self.body, 81, &.{ self.typeId(value_type), value, texel, @intCast(component) });
+            try self.imageResultComponent(inst, destination_index, .{ .id = value, .value_type = value_type });
             destination_index += 1;
         }
     }
@@ -9772,8 +9769,6 @@ const Builder = struct {
             try self.emit(&self.body, 196, &.{ self.bits_type, lsb_index, index_lsb, try self.constant(.bits32, 2) }); // OpShiftLeftLogical
             break :blk try self.addBits(msb, try self.addBits(lsb_index, offset_lsb));
         } else try self.addBits(try self.multiplyBits(index, stride), offset);
-        // SMEM can use VCC as ordinary scalar address data. Keep this separate
-        // from the legacy MUBUF handling of reserved SOFFSET encodings.
         const soffset = if (binding.soffset_value) |value|
             try self.constant(.bits32, value)
         else
@@ -10743,11 +10738,11 @@ const Builder = struct {
 
     fn bufferScalarOffset(self: *Builder, inst: instruction.Instruction) Error!u32 {
         if (inst.family == .smem) return self.source(inst.src2, .bits32);
+        // Vertex fetch prologs compute byte offsets in VCC_LO/HI between
+        // consecutive MUBUFs. Read those registers at the requesting instruction.
         return switch (inst.src2.kind) {
             .null,
             .m0,
-            .vcc_lo,
-            .vcc_hi,
             .exec_lo,
             .exec_hi,
             .ttmp,
@@ -16227,6 +16222,26 @@ test "fragment image load fetches a three-dimensional sampled descriptor" {
     try std.testing.expect(containsOpcode(module.words, 100)); // OpImage
     try std.testing.expect(containsOpcode(module.words, 95)); // OpImageFetch
     try std.testing.expectEqual(@as(usize, 4), countOpcode(module.words, 81));
+}
+
+test "ordinary unsigned texture fetch preserves integer VGPR values" {
+    const decoder = @import("decoder.zig");
+    var program = try decoder.decodeProgram(std.testing.allocator, &.{ 0xf0000108, 0, 0xbf810000 });
+    defer program.deinit(std.testing.allocator);
+    const binding = SampledImageBinding{ .resource_sgpr = 0, .sampler_sgpr = 0, .descriptor_index = 0, .multi_texel_format = .r8_uint };
+    var module = try translate(std.testing.allocator, &program, .{ .stage = .fragment, .sampled_images = &.{binding} });
+    defer module.deinit(std.testing.allocator);
+    const scalar = firstInstructionOperand(module.words, 25, 1).?; // OpTypeImage sampled component
+    const fetch_type = firstInstructionOperand(module.words, 95, 0).?; // OpImageFetch result
+    try std.testing.expectEqual(scalar, firstInstructionOperand(module.words, 81, 0).?);
+    var i: usize = 5;
+    while (i < module.words.len) : (i += module.words[i] >> 16) {
+        if (@as(u16, @truncate(module.words[i])) == 23 and module.words[i + 1] == fetch_type) {
+            try std.testing.expectEqualSlices(u32, &.{ scalar, 4 }, module.words[i + 2 ..][0..2]);
+            return;
+        }
+    }
+    return error.MissingFetchVectorType;
 }
 
 test "compute image load can fetch a compressed read-only sampled descriptor" {

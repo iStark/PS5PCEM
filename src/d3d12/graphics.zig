@@ -80,6 +80,39 @@ test "metadata utility accepts only a terminal null-export fragment" {
     try std.testing.expect(!isNullFragment(&discard));
 }
 
+/// A depth-only packet can omit the pixel program outright. DB_SHADER_CONTROL
+/// then decides whether the PS has any observable effect. Z_ORDER and
+/// ALPHA_TO_MASK_DISABLE are irrelevant with every color export unused; any
+/// other bit (coverage, kills, depth/stencil/mask exports, EXEC_ON_NOOP or an
+/// unrecognized extension) still needs the guest fragment stage. Alpha-to-mask
+/// also consumes PS alpha unless it is explicitly disabled.
+pub fn depthPassNeedsFragment(state: *const gpu.State) bool {
+    const control = state.readRegister(.context, 0x203) orelse return true; // DB_SHADER_CONTROL
+    const alpha_to_mask = state.readRegister(.context, 0x2dc) orelse 0; // DB_ALPHA_TO_MASK
+    if (alpha_to_mask & 1 != 0 and control & 0x800 == 0) return true;
+    return control & ~@as(u32, 0x830) != 0;
+}
+
+test "depth prepasses ignore inactive pixel programs but retain every side effect" {
+    var state = gpu.State{};
+    try std.testing.expect(depthPassNeedsFragment(&state));
+    for ([_]u32{ 0, 0x10, 0x20, 0x30, 0x800, 0x830 }) |control| {
+        try state.writeRegister(.context, 0x203, control);
+        try std.testing.expect(!depthPassNeedsFragment(&state));
+    }
+    for (0..32) |bit| {
+        const control = @as(u32, 1) << @as(u5, @intCast(bit));
+        if (control & 0x830 != 0) continue;
+        try state.writeRegister(.context, 0x203, control);
+        try std.testing.expect(depthPassNeedsFragment(&state));
+    }
+    try state.writeRegister(.context, 0x203, 0);
+    try state.writeRegister(.context, 0x2dc, 1);
+    try std.testing.expect(depthPassNeedsFragment(&state));
+    try state.writeRegister(.context, 0x203, 0x800);
+    try std.testing.expect(!depthPassNeedsFragment(&state));
+}
+
 /// A dispatcher does not imply a guest loop: nested selections with terminal
 /// exits can require it too. With only forward edges and no indirect calls,
 /// each guest block can execute at most once. Reserve one visit per instruction

@@ -94,6 +94,8 @@ pub fn main(init: std.process.Init) !void {
     try guestComputeForwardBranchesProbe(allocator);
     try guestComputeStatusIsolationProbe(allocator, &device);
     try guestComputeSampledProbe(allocator, &device);
+    try guestUnsignedFetchProbe(allocator, &device);
+    try guestBufferScalarOffsetProbe(allocator, &device);
 
     for ([_][2]u32{ .{ 1, 1 }, .{ 71, 37 }, .{ 256, 129 } }) |extent| {
         const width, const height = extent;
@@ -460,6 +462,53 @@ fn guestComputeStatusIsolationProbe(allocator: std.mem.Allocator, device: *d3d12
         }
     }
     std.debug.print("PASS compute status isolation: buffer/image/GDS writes commit only on completion, failure preserves all bytes and cached retries reset status\n", .{});
+}
+
+// A stencil-plane fetch must deliver 0..255 in the guest VGPR.
+fn guestUnsignedFetchProbe(allocator: std.mem.Allocator, device: *d3d12.Device) !void {
+    const code = [_]u32{
+        vop1(1, 8, 128), vop1(1, 9, 128), // integer coordinates (0,0)
+        0xf0000108, 0x00010008, // image_load v0, v[8:9], s[4:11] dmask:x
+        0xe0700000, 0x80000000, // buffer_store_dword v0, s[0:3]
+        0xbf810000,
+    };
+    var program = try rdna2.decodeProgram(allocator, &code);
+    defer program.deinit(allocator);
+    var shader = try rdna2.translateProgramSpirv(allocator, &program, .{
+        .stage = .compute,
+        .sampled_images = &.{.{ .resource_sgpr = 4, .sampler_sgpr = 0, .descriptor_index = 0, .multi_texel_format = .r8_uint }},
+        .descriptor_array_length = 1,
+        .sampled_image_array_length = 1,
+        .storage_buffers = &.{.{ .resource_sgpr = 0, .descriptor_index = 0, .extent_bytes = 4 }},
+    });
+    defer shader.deinit(allocator);
+    const texel = [_]u8{0xc3};
+    var output: u32 = 0;
+    try device.dispatchResourcesSpirv(shader.words, &.{d3d12.Buffer.fromSlice(std.mem.asBytes(&output))}, &.{}, &.{.{ .pixels = &texel, .size = 1, .width = 1, .height = 1, .format = 62 }}, .{ 1, 1, 1 }, false, false);
+    if (output != texel[0]) return error.UnsignedFetchMismatch;
+    std.debug.print("PASS R8_UINT texel fetch with exact integer GPU readback\n", .{});
+}
+
+fn guestBufferScalarOffsetProbe(allocator: std.mem.Allocator, device: *d3d12.Device) !void {
+    const code = [_]u32{
+        0xbeeb0384, // s_mov_b32 vcc_hi, 4
+        0xe0300000, 0x6b000000, // buffer_load_dword v0, s[0:3], vcc_hi
+        0xbeea0388, // s_mov_b32 vcc_lo, 8
+        0xe0700000, 0x6a000000, // buffer_store_dword v0, s[0:3], vcc_lo
+        0xbf810000,
+    };
+    var program = try rdna2.decodeProgram(allocator, &code);
+    defer program.deinit(allocator);
+    var shader = try rdna2.translateProgramSpirv(allocator, &program, .{
+        .stage = .compute,
+        .storage_buffers = &.{.{ .resource_sgpr = 0, .descriptor_index = 0 }},
+        .descriptor_array_length = 1,
+    });
+    defer shader.deinit(allocator);
+    var values = [_]u32{ 11, 22, 33, 44 };
+    try device.dispatchSpirv(shader.words, &.{d3d12.Buffer.fromSlice(std.mem.asBytes(&values))}, .{ 1, 1, 1 }, false);
+    if (!std.mem.eql(u32, &values, &.{ 11, 22, 22, 44 })) return error.BufferScalarOffsetMismatch;
+    std.debug.print("PASS VCC register offsets in buffer loads and stores\n", .{});
 }
 
 fn guestComputeSampledProbe(allocator: std.mem.Allocator, device: *d3d12.Device) !void {

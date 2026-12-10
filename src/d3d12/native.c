@@ -23,6 +23,8 @@
 
 /* rdna2.spirv.gds_descriptor_binding; backend.zig asserts the same value. */
 #define PS5_GDS_BINDING 38u
+#define PS5_UINT_2D_BINDING 41u
+#define SAMPLED_BANK_COUNT 5u
 #define PS5_SHADER_LOOP_BUDGET_EXCEEDED ((HRESULT)0x80040201u)
 
 extern int ps5_d3d12_equal_bytes(const uint8_t *a, const uint8_t *b, size_t size);
@@ -860,7 +862,7 @@ static HRESULT compile_spirv_uncached(Ps5D3D12 *c, const uint32_t *words, size_t
         const uint32_t expected_count = storage ? buffer_count : sampled ? image_count : 0;
         // For compute, `scalars` instead selects the persistent GDS block,
         // bound as one UAV immediately after the guest storage array.
-        if ((!storage && !sampled && !typed) || count > (typed ? storage_count : storage ? 1u + (scalars != 0) + (stage != SpvExecutionModelVertex) : 4u)) {
+        if ((!storage && !sampled && !typed) || count > (typed ? storage_count : storage ? 1u + (scalars != 0) + (stage != SpvExecutionModelVertex) : SAMPLED_BANK_COUNT)) {
             snprintf(c->error, sizeof(c->error), "D3D12 shader resource kind %u/count %zu is not supported by this pipeline", kind, count);
             goto done;
         }
@@ -884,10 +886,10 @@ static HRESULT compile_spirv_uncached(Ps5D3D12 *c, const uint32_t *words, size_t
             const int scalar = storage && scalars && binding == 10 && stage != SpvExecutionModelGLCompute;
             const int global = storage && scalars && binding == PS5_GDS_BINDING && stage == SpvExecutionModelGLCompute;
             const int status = storage && (stage == SpvExecutionModelFragment || stage == SpvExecutionModelGLCompute) && set == 1 && binding == 0;
-            // Shared SPIR-V banks: 2D=1, CubeArray=36, 2DArray=37, 3D=35.
+            // Shared SPIR-V banks: 2D=1, CubeArray=36, 2DArray=37, 3D=35, uint 2D=41.
             // Give each a distinct HLSL register range. The root signature
             // aliases those SRV ranges onto the same proven snapshot slots.
-            const int image_bank = binding == 1 ? 0 : binding == 36 ? 1 : binding == 37 ? 2 : binding == 35 ? 3 : -1;
+            const int image_bank = binding == 1 ? 0 : binding == 36 ? 1 : binding == 37 ? 2 : binding == 35 ? 3 : binding == PS5_UINT_2D_BINDING ? 4 : -1;
             if ((!status && set != 0) || (scalar || global || status ? spvc_type_get_num_array_dimensions(type) != 0 :
                 (!expected_count || (storage ? binding != 0 : image_bank < 0) || spvc_type_get_num_array_dimensions(type) != 1 ||
                 !spvc_type_array_dimension_is_literal(type, 0) || spvc_type_get_array_dimension(type, 0) != expected_count))) {
@@ -1006,7 +1008,7 @@ static HRESULT storage_root(Ps5D3D12 *c, uint32_t count, uint32_t images, uint32
         ranges[range_count++].OffsetInDescriptorsFromTableStart = count;
     }
     D3D12_ROOT_PARAMETER parameters[4] = {0};
-    D3D12_DESCRIPTOR_RANGE sampled_ranges[2][4] = {0};
+    D3D12_DESCRIPTOR_RANGE sampled_ranges[2][SAMPLED_BANK_COUNT] = {0};
     UINT parameter_count = 0;
     if (range_count) {
         parameters[parameter_count].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
@@ -1014,14 +1016,14 @@ static HRESULT storage_root(Ps5D3D12 *c, uint32_t count, uint32_t images, uint32
         parameters[parameter_count++].DescriptorTable.pDescriptorRanges = ranges;
     }
     if (sampled) for (UINT table = 0; table < 2; ++table) {
-        for (UINT bank = 0; bank < 4; ++bank) {
+        for (UINT bank = 0; bank < SAMPLED_BANK_COUNT; ++bank) {
             sampled_ranges[table][bank].RangeType = table ? D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER : D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
             sampled_ranges[table][bank].NumDescriptors = sampled;
             sampled_ranges[table][bank].BaseShaderRegister = (table ? 0 : storage_buffers) + bank * sampled;
             sampled_ranges[table][bank].OffsetInDescriptorsFromTableStart = 0;
         }
         parameters[parameter_count].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
-        parameters[parameter_count].DescriptorTable.NumDescriptorRanges = 4;
+        parameters[parameter_count].DescriptorTable.NumDescriptorRanges = SAMPLED_BANK_COUNT;
         parameters[parameter_count++].DescriptorTable.pDescriptorRanges = sampled_ranges[table];
     }
     if (status) {
@@ -1044,7 +1046,7 @@ static HRESULT guest_graphics_root(Ps5D3D12 *c, uint32_t buffers, uint32_t image
     // D3D's SV_VertexID/InstanceID exclude the draw's base values; Vulkan's
     // VertexIndex/InstanceIndex (used by the shared translator) include them.
     D3D12_ROOT_PARAMETER parameters[6] = {0};
-    D3D12_DESCRIPTOR_RANGE ranges[3][4] = {0};
+    D3D12_DESCRIPTOR_RANGE ranges[3][SAMPLED_BANK_COUNT] = {0};
     parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
     parameters[0].Constants.Num32BitValues = 2;
     parameters[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_VERTEX;
@@ -1052,7 +1054,7 @@ static HRESULT guest_graphics_root(Ps5D3D12 *c, uint32_t buffers, uint32_t image
     const D3D12_DESCRIPTOR_RANGE_TYPE kinds[3] = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, D3D12_DESCRIPTOR_RANGE_TYPE_SRV, D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER};
     UINT parameter_count = 1;
     for (UINT i = 0; i < 3; ++i) if (counts[i]) {
-        const UINT banks = i == 0 ? 1 : 4;
+        const UINT banks = i == 0 ? 1 : SAMPLED_BANK_COUNT;
         for (UINT bank = 0; bank < banks; ++bank) {
             ranges[i][bank].RangeType = kinds[i]; ranges[i][bank].NumDescriptors = counts[i];
             ranges[i][bank].BaseShaderRegister = (i == 1 ? buffers : 0) + bank * counts[i];
@@ -1803,7 +1805,7 @@ static int valid_sampled_image(const Ps5D3D12Image *image) {
     case DXGI_FORMAT_R32G32_FLOAT: bytes = 8; if (image->srgb) return 0; break;
     case DXGI_FORMAT_R32G32B32A32_FLOAT: bytes = 16; if (image->srgb) return 0; break;
     case DXGI_FORMAT_R32_FLOAT: case DXGI_FORMAT_R16G16_FLOAT: case DXGI_FORMAT_R10G10B10A2_UNORM: case DXGI_FORMAT_R11G11B10_FLOAT: case DXGI_FORMAT_R16G16_UNORM: case DXGI_FORMAT_R16G16_SNORM: bytes = 4; if (image->srgb) return 0; break;
-    case DXGI_FORMAT_R8_UNORM: case DXGI_FORMAT_R8_SNORM: bytes = 1; if (image->srgb) return 0; break;
+    case DXGI_FORMAT_R8_UNORM: case DXGI_FORMAT_R8_UINT: case DXGI_FORMAT_R8_SNORM: bytes = 1; if (image->srgb) return 0; break;
     case DXGI_FORMAT_R16_UNORM: case DXGI_FORMAT_R16_FLOAT: case DXGI_FORMAT_R8G8_UNORM: case DXGI_FORMAT_B4G4R4A4_UNORM: case DXGI_FORMAT_R16_SNORM: case DXGI_FORMAT_R8G8_SNORM: bytes = 2; if (image->srgb) return 0; break;
     case DXGI_FORMAT_BC1_UNORM: block = 4; bytes = 8; break;
     case DXGI_FORMAT_BC6H_UF16: case DXGI_FORMAT_BC6H_SF16: block = 4; bytes = 16; if (image->srgb) return 0; break;

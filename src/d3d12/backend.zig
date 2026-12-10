@@ -388,6 +388,15 @@ pub const Renderer = struct {
     fn reader(self: *Renderer) gpu.ShaderMemoryReader {
         return .{ .context = self, .read_fn = read };
     }
+    /// A depth-only packet without a pixel program still needs a valid native
+    /// fragment stage. Feed the translator the exact RDNA2 empty program so the
+    /// resulting PS performs no exports while raster depth/stencil still runs.
+    fn readEmptyFragmentProgram(_: ?*anyopaque, address: u64, bytes: []u8) bool {
+        const end_program = [_]u8{ 0, 0, 0x81, 0xbf }; // s_endpgm
+        if (address > end_program.len or bytes.len > end_program.len - address) return false;
+        @memcpy(bytes, end_program[@intCast(address)..][0..bytes.len]);
+        return true;
+    }
     fn from(context: ?*anyopaque) *Renderer {
         return @ptrCast(@alignCast(context.?));
     }
@@ -637,7 +646,7 @@ pub const Renderer = struct {
                 continue;
             };
             defer analysis.deinit(self.allocator);
-            for (analysis.program.instructions.items[0..@min(32, analysis.program.instructions.items.len)]) |inst| {
+            for (analysis.program.instructions.items[0..@min(160, analysis.program.instructions.items.len)]) |inst| {
                 std.debug.print("  0x{x}: {s} dst={s}{d} src={s}{d},{s}{d}\n", .{
                     inst.pc,                  @tagName(inst.opcode), @tagName(inst.dst.kind),  inst.dst.reg,
                     @tagName(inst.src0.kind), inst.src0.reg,         @tagName(inst.src1.kind), inst.src1.reg,
@@ -910,6 +919,16 @@ pub const Renderer = struct {
                 render.depth_control.clear_enabled or render.depth_control.stencil_enabled or
                 render.depth_control.stencil_clear_enabled);
         if (!color_writes and !depth_work) return;
+        // CB_DISABLE and an empty CB_TARGET_MASK suppress every color export.
+        // A depth/stencil pass often leaves the previous pass's color
+        // attachments bound; treat those slots as targetless and let the
+        // existing depth-only path use the depth extent. Color metadata modes
+        // and resolves keep their explicit rejection below.
+        if (!color_writes and !render.color_control.isMetadataOperation()) {
+            render.color_targets = @splat(null);
+            render.color_count = 0;
+            render.active_color_count = 0;
+        }
         if ((state.readRegister(.context, 0) orelse 0) & ~@as(u32, 0x63) != 0) return error.DepthMetadataOperationNotImplemented;
         if (render.color_count != 0 and render.color_targets[0] == null) return error.SparseColorTargetsNotImplemented;
         const target = render.color_targets[0];
@@ -925,7 +944,10 @@ pub const Renderer = struct {
             extra_keys[slot - 1] = .{ .address = color.address, .layout = layout, .swap_red_blue = color.component_swap == 1, .native_format = try surfaces.colorFormat(color), .cmask = try surfaces.Cmask.fromTarget(color, state) };
             extra_dcc[slot - 1] = surfaces.colorDcc(color);
         }
-        if (graphics.hasDepthPlane(state) and (state.readRegister(.context, 0x200) orelse 0) & (1 << 3) != 0) return error.DepthBoundsNotImplemented;
+        // DB_RENDER_CONTROL retains the depth-bounds enable after a pass
+        // switches depth testing off. The bounds test is part of depth testing,
+        // so a disabled test has no observable effect and needs no rejection.
+        if (render.depth_control.test_enabled and (state.readRegister(.context, 0x200) orelse 0) & (1 << 3) != 0) return error.DepthBoundsNotImplemented;
         const color_dcc = if (target) |color| surfaces.colorDcc(color) else null;
         if (render.color_control.isMetadataOperation() or (target != null and
             ((state.readRegister(.context, 0x202) != null and !render.color_control.allowsAttachmentWrites(render.target_mask)) or render.color_control.logic_operation != 0xcc))) return error.ColorMetadataAndLogicOpsNotImplemented;
@@ -1054,10 +1076,37 @@ pub const Renderer = struct {
         }
         if (render.scissor) |scissor| draw_state.scissor = .{ scissor.left, scissor.top, scissor.right, scissor.bottom };
         const vs_bindings = try gpu.ShaderBindings.capture(state, routing.stage, null, self.reader());
-        const ps_bindings = try gpu.ShaderBindings.capture(state, .pixel, null, self.reader());
+        // A depth-only packet may omit the pixel program outright, and games
+        // also leave a preceding pass's pixel program bound during opaque
+        // depth prepasses. DB_SHADER_CONTROL decides whether that stale guest
+        // PS has any observable effect. When it does not, use the exact RDNA2
+        // empty program so raster depth/stencil still runs without touching
+        // unrelated color exports or resources.
+        const pixel_address = gpu.resources.ShaderStage.pixel.programAddress(state);
+        const depth_only = target == null;
+        const empty_pixel = depth_only and (pixel_address == null or !graphics.depthPassNeedsFragment(state));
+        if (pixel_address == null and !depth_only) return error.MissingProgram;
+        const ps_bindings = if (!empty_pixel)
+            try gpu.ShaderBindings.capture(state, .pixel, null, self.reader())
+        else
+            gpu.ShaderBindings{
+                .stage = .pixel,
+                .user_data_stage = .pixel,
+                .program_address = 0,
+                .user_data_count = 0,
+                .scalar_user_data_base = 0,
+                .user_data = @splat(0),
+                .metadata = null,
+                .srt_address = null,
+                .direct_pointers = .{},
+            };
+        const ps_reader = if (empty_pixel)
+            gpu.ShaderMemoryReader{ .context = null, .read_fn = readEmptyFragmentProgram }
+        else
+            self.reader();
         const vs_lease = try self.shader_analyses.acquire(self.allocator, self.reader(), vs_bindings.program_address);
         defer vs_lease.release();
-        const ps_lease = try self.shader_analyses.acquire(self.allocator, self.reader(), ps_bindings.program_address);
+        const ps_lease = try self.shader_analyses.acquire(self.allocator, ps_reader, ps_bindings.program_address);
         defer ps_lease.release();
         const vs = vs_lease.view();
         const ps = ps_lease.view();

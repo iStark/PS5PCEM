@@ -261,6 +261,7 @@ pub const DrawResources = struct {
         const format: u32 = switch (descriptor.unified_format) {
             1 => 61, // R8_UNORM
             2 => 63, // R8_SNORM
+            5 => if (image_fetch and dimension == 0) 62 else 0, // R8_UINT
             7 => 56, // R16_UNORM
             8 => 58, // R16_SNORM
             13 => 54, // R16_FLOAT
@@ -510,6 +511,7 @@ pub const DrawResources = struct {
                 3 => .three_d,
                 else => unreachable,
             },
+            .multi_texel_format = if (format == 62) .r8_uint else null,
             .minimum_lod = image.min_lod,
             .maximum_lod = image.max_lod,
             .texel_coordinates_extent = if (unnormalized) .{ view_width, view_height } else null,

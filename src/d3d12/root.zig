@@ -406,7 +406,7 @@ pub const Device = struct {
         for (buffers) |buffer| if (buffer.size == 0 or buffer.size % 4 != 0 or buffer.size > 256 * 1024 * 1024) return error.InvalidArgument;
         for (images) |image| {
             if (image.size != try sampledImageMipChainSize(image.width, image.height, image.format, image.layers, image.dimension, image.mip_levels) or image.srgb > 1 or
-                ((image.format == 10 or image.format == 24 or image.format == 54 or image.format == 41 or image.format == 34 or image.format == 56 or image.format == 61 or image.format == 49 or image.format == 115 or image.format == 95 or image.format == 96) and image.srgb != 0) or
+                ((image.format == 10 or image.format == 24 or image.format == 54 or image.format == 41 or image.format == 34 or image.format == 56 or image.format == 61 or image.format == 62 or image.format == 49 or image.format == 115 or image.format == 95 or image.format == 96) and image.srgb != 0) or
                 image.address_u < 1 or image.address_u > 5 or image.address_v < 1 or image.address_v > 5 or
                 image.address_w < 1 or image.address_w > 5 or image.filter & ~@as(u32, 0x15) != 0 or
                 !std.math.isFinite(image.min_lod) or !std.math.isFinite(image.max_lod) or !std.math.isFinite(image.lod_bias) or
@@ -521,7 +521,7 @@ pub fn sampledImageSize(width: u32, height: u32, format: u32) Error!usize {
     if (format == 10) return colorSize(width, height, format);
     if (format == 11 or format == 13 or format == 16) return rgba * 2;
     if (format == 2) return rgba * 4;
-    if (format == 61 or format == 63) return rgba / 4;
+    if (format == 61 or format == 62 or format == 63) return rgba / 4;
     if (format == 56 or format == 54 or format == 49 or format == 115 or format == 58 or format == 51) return rgba / 2;
     // Native BC base dimensions must be whole 4x4 blocks. Smaller mip levels
     // will need a separate subresource path; never pad and change guest UVs.
