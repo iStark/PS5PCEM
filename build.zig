@@ -153,10 +153,22 @@ pub fn build(b: *std.Build) void {
         },
     });
 
+    const archive_path = b.createModule(.{ .root_source_file = b.path("src/archive_path.zig") });
+
     // ZArchive (.zar) game dumps: zstd-compressed blocks, a file tree, and a
     // big-endian footer, reimplemented in pure Zig. No third-party code.
     const zarchive = b.addModule("zarchive", .{
         .root_source_file = b.path("src/zarchive/root.zig"),
+        .imports = &.{.{ .name = "archive_path", .module = archive_path }},
+        .target = target,
+        .optimize = optimize,
+    });
+
+    // FPFS (.ffpfsc) game dumps: a PFS v2 image around a single PFSC-packed
+    // exFAT volume, reimplemented in pure Zig. Read-only, never mounts.
+    const ffpfsc = b.addModule("ffpfsc", .{
+        .root_source_file = b.path("src/ffpfsc/root.zig"),
+        .imports = &.{.{ .name = "archive_path", .module = archive_path }},
         .target = target,
         .optimize = optimize,
     });
@@ -686,12 +698,12 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/pkgextractor.zig"),
             .target = target,
             .optimize = optimize,
-            .imports = &.{ .{ .name = "pkg", .module = pkg }, .{ .name = "zarchive", .module = zarchive } },
+            .imports = &.{ .{ .name = "pkg", .module = pkg }, .{ .name = "zarchive", .module = zarchive }, .{ .name = "ffpfsc", .module = ffpfsc } },
         }),
     });
     const install_pkgextractor = b.addInstallArtifact(pkgextractor, .{});
     b.getInstallStep().dependOn(&install_pkgextractor.step);
-    const build_pkgextractor_step = b.step("build-pkgextractor", "Build only the PKG/ZAR extractor");
+    const build_pkgextractor_step = b.step("build-pkgextractor", "Build only the PKG/ZAR/FFPFSC extractor");
     build_pkgextractor_step.dependOn(&install_pkgextractor.step);
 
     // Zero-dependency native launcher. It selects the title directory, stores
@@ -896,6 +908,7 @@ pub fn build(b: *std.Build) void {
         input,
         pkg,
         zarchive,
+        ffpfsc,
         hle,
         cpu,
         loader,
@@ -922,6 +935,8 @@ pub fn build(b: *std.Build) void {
     const test_filter = b.option([]const u8, "test-filter", "Run only tests whose names contain this text");
     const zarchive_tests = b.addTest(.{ .root_module = zarchive });
     b.step("test-zarchive", "Run ZArchive reader and extraction tests").dependOn(&b.addRunArtifact(zarchive_tests).step);
+    const ffpfsc_tests = b.addTest(.{ .root_module = ffpfsc });
+    b.step("test-ffpfsc", "Run FFPFSC reader and extraction tests").dependOn(&b.addRunArtifact(ffpfsc_tests).step);
     const runtime_tests = b.addTest(.{
         .root_module = runtime,
         .filters = if (test_filter) |filter| &.{filter} else &.{},

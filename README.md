@@ -30,17 +30,17 @@
 ## Launcher
 
 <p align="center">
-  <img src="docs/images/launcher-library.png" alt="PS5PCEM launcher in English showing the game library, Vulkan / DirectX 12 selection, FPS limits, and separate Extract PKG and Extract ZAR buttons">
+  <img src="docs/images/launcher-library.png" alt="English game library with Severed Steel selected and buttons to extract PKG, ZAR and FFPFSC archives">
 </p>
 
-<p align="center"><em>The English Windows launcher with local cover art, Vulkan / DirectX 12 selection, FPS limits, separate PKG / ZAR extraction, and direct game launching.</em></p>
+<p align="center"><em>The Windows launcher with DirectX 12 selected for Severed Steel.</em></p>
 
 The launcher remembers up to 48 recent titles across pages of eight, shown as cover
 tiles or as a table and searchable by title, title ID or folder name. It reads artwork
 from each title's local `sce_sys/icon0.png`, detects DualSense and DualShock controllers,
 and keeps portable settings and savedata beside the application. It reports
 whether the host can run Vulkan before a title is started, naming the device it
-found, offers separate **Extract PKG** and **Extract ZAR** buttons, and asks
+found, offers **Extract PKG**, **Extract ZAR** and **Extract FFPFSC**, and asks
 GitHub Releases whether a newer version is available.
 
 Version 0.3.6 offers **Vulkan / DirectX 12** in the Windows library and Settings.
@@ -160,10 +160,10 @@ limitations. The Windows game measurements do not establish Linux performance.
    (`.zar`) runs it directly, streamed read-only without extracting; from a
    command prompt, `game-run game.zar` does the same.
 
-To unpack a dump instead, use **Extract ZAR** (or **Extract PKG** for a debug
-package). The launcher shows extraction progress and adds the resulting folder
-to the library. ZAR extraction creates a new folder beside the archive, using
-its filename without `.zar`; existing output folders are never overwritten.
+In the library, choose **Extract ZAR**, **Extract FFPFSC** or **Extract PKG**
+for the corresponding format. The launcher shows progress and adds the extracted
+folder to the library. ZAR and FFPFSC extraction create a new folder beside the
+archive using its filename without the extension.
 
 Games, firmware, keys, system libraries, and console software are not included.
 

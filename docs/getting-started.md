@@ -53,14 +53,14 @@ the publishing script requires all six packages and matching SHA-256 entries.
 
 ### Extracting game content
 
-Both launchers have separate **Extract PKG** and **Extract ZAR** buttons in the
-library. Each opens a file chooser for that format and runs `pkgextractor` with
+The library offers **Extract PKG**, **Extract ZAR** and **Extract FFPFSC**. Each opens a file chooser for that format and runs `pkgextractor` with
 live progress and a copyable log. Successful extraction selects the output
 folder and adds it to the library; a missing `eboot.bin` is reported explicitly.
 
 ```sh
 pkgextractor game.pkg
 pkgextractor game.zar
+pkgextractor game.ffpfsc
 pkgextractor game.zar -o another-output-folder
 ```
 
@@ -70,6 +70,8 @@ extraction requires a new output directory: existing files are not overwritten,
 and malformed paths or trees are rejected before writing. A later decode or
 disk error reports failure and may leave partial output; choose a new directory
 for a retry. This extracts the archive as stored and does not decrypt content.
+FFPFSC extraction also requires a new directory. It reads a PFSC-compressed
+exFAT volume from a plain PFS image and writes its game files beside the archive.
 Direct read-only launch with `game-run game.zar` remains available.
 
 ### Launcher documentation images
