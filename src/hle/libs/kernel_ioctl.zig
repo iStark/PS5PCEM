@@ -977,15 +977,8 @@ pub fn reset() void {
     graphics_device.reset();
 }
 
-/// A private graphics-related capability query used by the shipped driver.
-///
-/// Its published name has not been recovered, so it remains registered by the
-/// identifier the driver imports. Every call site takes no arguments and uses
-/// the result as a boolean to select a hardware-specific memory layout. The
-/// retail profile does not expose that optional layout. Returning false also
-/// keeps the selected sizes on the PS5's 16 KiB page boundary; returning a
-/// kernel error is incorrect because any non-zero value enables the mode.
-fn graphicsMemoryModeEnabled() callconv(abi.guest) i32 {
+/// The driver installs its submission observer only for instrumented titles.
+fn isThreadSanitizerEnabled() callconv(abi.guest) i32 {
     return 0;
 }
 
@@ -993,9 +986,9 @@ pub const exports = [_]symbols.Export{
     .{ .name = "ioctl", .function = trace.wrap("ioctl", &ioctl), .expect_id = "PfccT7qURYE" },
     .{ .name = "_ioctl", .function = trace.wrap("_ioctl", &ioctl), .expect_id = "wW+k21cmbwQ" },
     .{
-        .name = "libkernel:LzoM-wVLJDE",
-        .function = trace.wrap("libkernel:LzoM-wVLJDE", &graphicsMemoryModeEnabled),
-        .id_override = "LzoM-wVLJDE",
+        .name = "sceKernelIsThreadSanitizerEnabled",
+        .function = trace.wrap("sceKernelIsThreadSanitizerEnabled", &isThreadSanitizerEnabled),
+        .expect_id = "LzoM-wVLJDE",
     },
 };
 
@@ -1396,8 +1389,8 @@ test "other graphics requests remain refused" {
     try testing.expectEqual(@as(u32, 0xdead_beef), value);
 }
 
-test "the private graphics memory mode is disabled for retail" {
-    try testing.expectEqual(@as(i32, 0), graphicsMemoryModeEnabled());
+test "guest thread sanitizer instrumentation is disabled" {
+    try testing.expectEqual(@as(i32, 0), isThreadSanitizerEnabled());
 }
 
 test "device control exports register under published identifiers" {

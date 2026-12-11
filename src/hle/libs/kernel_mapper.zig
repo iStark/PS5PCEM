@@ -199,6 +199,21 @@ fn getParam(param: ?*align(1) [7]u64) callconv(abi.guest) i32 {
     if (!host.isHostRangeReadable(@intFromPtr(output), 8)) return E.efault.raw();
     const size = output[0];
     if (size < 8 or size > 56 or size & 7 != 0) return E.einval.raw();
+    return copyMapperParams(output, size);
+}
+
+// The driver's kern.amm.param query accepts a byte count, including a partial
+// last field. Only that prefix is copied back into the guest's record.
+fn getParamForAgc(param: ?*align(1) [7]u64) callconv(abi.guest) i32 {
+    const output = param orelse return E.einval.raw();
+    if (!host.isHostRangeReadable(@intFromPtr(output), @sizeOf(u64))) return E.efault.raw();
+    const size = output[0];
+    if (size > @sizeOf([7]u64)) return E.einval.raw();
+    if (size == 0) return errno.ok;
+    return copyMapperParams(output, size);
+}
+
+fn copyMapperParams(output: *align(1) [7]u64, size: u64) i32 {
     if (!writable(output, @intCast(size))) return E.efault.raw();
     // Match the virtual windows already published by our libSceAmpr HLE.
     const values = [_]u64{ size, 0x1000000000, 0x2000000000, 0x1800000000, 0x2000000000, 0, 0 };
@@ -288,10 +303,41 @@ pub const exports = [_]symbols.Export{
     .{ .name = "sceKernelWaitCommandBufferCompletion", .function = trace.wrap("sceKernelWaitCommandBufferCompletion", &waitCompletion), .expect_id = "3GqBPApWgPY" },
     .{ .name = "sceKernelGiveDirectMemoryToMapper", .function = trace.wrap("sceKernelGiveDirectMemoryToMapper", &giveDirectMemory), .expect_id = "H59T7YvKI5M" },
     .{ .name = "sceKernelMapperGetParam", .function = trace.wrap("sceKernelMapperGetParam", &getParam), .expect_id = "1yXS+iqB3wQ" },
+    .{ .name = "sceKernelMapperGetParamForAgc", .function = trace.wrap("sceKernelMapperGetParamForAgc", &getParamForAgc), .expect_id = "aj7wRdAWFeM" },
 };
 
 pub fn register(db: *symbols.Database, gpa: std.mem.Allocator) symbols.Error!void {
     try db.addLibrary(gpa, .{ .name = "libkernel", .version = 1 }, .{ .name = "libkernel", .version_major = 1, .version_minor = 1 }, &exports);
+}
+
+test "AGC reads the mapper windows through a byte-sized versioned record" {
+    var db = symbols.Database{};
+    defer db.deinit(std.testing.allocator);
+    try register(&db, std.testing.allocator);
+    const symbol = db.find(.{
+        .id = "aj7wRdAWFeM".*,
+        .library = .{ .name = "libkernel" },
+        .module = .{ .name = "libkernel" },
+        .type = .function,
+    }) orelse return error.MissingAgcMapper;
+    const query: *const fn (?*align(1) [7]u64) callconv(abi.guest) i32 = @ptrFromInt(symbol.address);
+    var reference = [_]u64{56} ++ [_]u64{0} ** 6;
+    try std.testing.expectEqual(errno.ok, getParam(&reference));
+    var buffer: [58]u8 = undefined;
+    const record: *align(1) [7]u64 = @ptrCast(&buffer[1]);
+    for ([_]usize{ 0, 3, 13, 37, 56, 57 }) |size| {
+        @memset(&buffer, 0xa5);
+        std.mem.writeInt(u64, buffer[1..9], size, .little);
+        var expected = buffer;
+        if (size <= 56) {
+            reference[0] = size;
+            @memcpy(expected[1..][0..size], std.mem.asBytes(&reference)[0..size]);
+        }
+        try std.testing.expectEqual(if (size <= 56) errno.ok else E.einval.raw(), query(record));
+        try std.testing.expectEqualSlices(u8, &expected, &buffer);
+    }
+    try std.testing.expectEqual(E.einval.raw(), query(null));
+    try std.testing.expectEqual(E.efault.raw(), query(@ptrFromInt(1)));
 }
 
 test "AMM issue 8 resolves every reported libkernel import with checked names" {

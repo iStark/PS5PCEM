@@ -1055,14 +1055,42 @@ pub const driver_module = symbols.Module{
     .version_minor = 1,
 };
 
+// libSceAgcDriver imports this callback by address and registers it only
+// when sceKernelIsThreadSanitizerEnabled is true. Uninstrumented guest
+// submissions generate no sanitizer events.
+fn observeSanitizerSubmission(_: usize, _: usize, _: usize) callconv(abi.guest) void {}
+
+const sanitizer_library = symbols.Library{ .name = "libSceDbgThreadSanitizer_for_agc_driver" };
+const sanitizer_module = symbols.Module{ .name = "libSceDbgThreadSanitizer" };
+const sanitizer_callback = symbols.Export{
+    .name = "libSceDbgThreadSanitizer_for_agc_driver:iCzcQSfuX-E",
+    .function = trace.wrap("libSceDbgThreadSanitizer_for_agc_driver:iCzcQSfuX-E", &observeSanitizerSubmission),
+    .id_override = "iCzcQSfuX-E",
+};
+
 pub fn register(db: *symbols.Database, gpa: std.mem.Allocator) symbols.Error!void {
     try db.addLibrary(gpa, library, module, &exports);
     try db.addLibrary(gpa, driver_library, driver_module, &driver_exports);
+    try db.add(gpa, sanitizer_library, sanitizer_module, sanitizer_callback);
 }
 
 // ---------------------------------------------------------------------------
 
 const testing = std.testing;
+
+test "AGC resolves the optional submission observer from the sanitizer module" {
+    var db = symbols.Database{};
+    defer db.deinit(testing.allocator);
+    try register(&db, testing.allocator);
+    const symbol = db.find(.{
+        .id = "iCzcQSfuX-E".*,
+        .library = .{ .name = "libSceDbgThreadSanitizer_for_agc_driver" },
+        .module = .{ .name = "libSceDbgThreadSanitizer" },
+        .type = .function,
+    }) orelse return error.MissingSubmissionObserver;
+    const callback: *const fn (usize, usize, usize) callconv(abi.guest) void = @ptrFromInt(symbol.address);
+    callback(0, 0, 0);
+}
 
 fn fixture(storage: []u32) CommandBuffer {
     return .{
@@ -1288,7 +1316,7 @@ test "graphics exports register under published identifiers" {
     var db = symbols.Database{};
     defer db.deinit(testing.allocator);
     try register(&db, testing.allocator);
-    try testing.expectEqual(exports.len + driver_exports.len, db.count());
+    try testing.expectEqual(exports.len + driver_exports.len + 1, db.count());
     try testing.expect(db.findByName("sceAgcDcbDrawIndexIndirectMulti", .function) != null);
     try testing.expect(db.findByName("sceAgcDriverSubmitMultiAcbs", .function) != null);
 }
