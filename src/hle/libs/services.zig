@@ -67,6 +67,27 @@ pub fn noDevice(_: u64, _: u64, _: u64, _: u64, _: u64, _: u64) callconv(abi.gue
     return unavailable;
 }
 
+// The device bus has no guest keyboard endpoints. It can be initialized
+// repeatedly; it never creates a binding that could later be removed.
+pub fn mbusInit() callconv(abi.guest) i32 {
+    return errno.ok;
+}
+
+pub fn mbusAddHandle(_: u32, _: i32, _: u64, _: u32, _: u32, _: u32) callconv(abi.guest) i32 {
+    return errno.KernelError.enodev.raw();
+}
+
+pub fn mbusRemoveHandle(_: u32, _: i32) callconv(abi.guest) i32 {
+    return errno.KernelError.ebadf.raw();
+}
+
+test "initializing the device bus does not create guest keyboard handles" {
+    try std.testing.expectEqual(errno.ok, mbusInit());
+    try std.testing.expectEqual(errno.ok, mbusInit());
+    try std.testing.expectEqual(errno.KernelError.enodev.raw(), mbusAddHandle(6, 1, 1, 0, 0, 0));
+    try std.testing.expectEqual(errno.KernelError.ebadf.raw(), mbusRemoveHandle(6, 1));
+}
+
 /// Boolean device probes return false without manufacturing an error path.
 pub fn notAttached(_: u64, _: u64, _: u64, _: u64, _: u64, _: u64) callconv(abi.guest) i32 {
     return 0;

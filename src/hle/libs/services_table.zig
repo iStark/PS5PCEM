@@ -19,6 +19,13 @@ const videodec2 = @import("videodec2.zig");
 const trace = @import("../trace.zig");
 const symbols = @import("../symbols.zig");
 
+const mbus_exports = [_]symbols.Export{
+    .{ .name = "sceMbusInit", .function = trace.wrap("sceMbusInit", &services.mbusInit), .expect_id = "wRPXMGtkOq0" },
+    .{ .name = "sceMbusAddHandleByUserId", .function = trace.wrap("sceMbusAddHandleByUserId", &services.mbusAddHandle), .expect_id = "CwDVsGO6U3Q" },
+    .{ .name = "sceMbusAddHandleByDeviceId", .function = trace.wrap("sceMbusAddHandleByDeviceId", &services.mbusAddHandle), .expect_id = "WW1zKfNo6HI" },
+    .{ .name = "sceMbusRemoveHandle", .function = trace.wrap("sceMbusRemoveHandle", &services.mbusRemoveHandle), .expect_id = "+la07V7EES0" },
+};
+
 pub const ipmi_exports = [_]symbols.Export{
     .{ .name = "_ZN4IPMI6Client6ConfigC1Ev", .function = trace.wrap("IPMI::Client::Config::Config", &services.ipmiClientConfigInit), .expect_id = "O1lQ2+do5r4" },
     .{ .name = "_ZN4IPMI6Client6createEPPS0_PKNS0_6ConfigEPvS6_", .function = trace.wrap("IPMI::Client::create", &services.ipmiClientCreate), .expect_id = "0zsTiDhM0nU" },
@@ -681,6 +688,7 @@ const content_export_exports = [_]symbols.Export{
 pub const Table = struct { library: []const u8, module: []const u8, exports: []const symbols.Export };
 
 pub const all = [_]Table{
+    .{ .library = "libSceMbus", .module = "libSceMbus", .exports = &mbus_exports },
     .{ .library = "libSceAgc", .module = "libSceAgc", .exports = &agc_exports },
     .{ .library = "libSceAvPlayer", .module = "libSceAvPlayer", .exports = &avplayer_exports },
     .{ .library = "libSceCamera2", .module = "libSceCamera", .exports = &camera2_exports },
