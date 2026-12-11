@@ -1628,6 +1628,27 @@ pub fn scePthreadRwlockattrSettype(attr_raw: ?*RwlockAttrHandle, kind: i32) call
     return errno.ok;
 }
 
+fn pthreadBarrierInit(barrier: ?*BarrierHandle, attr: ?*const anyopaque, count: u32) callconv(abi.guest) i32 {
+    if (attr != null) return errno.Posix.enotsup;
+    const output = barrier orelse return errno.Posix.einval;
+    if (!kernel_memory.isGuestRangeWritable(@intFromPtr(output), @sizeOf(BarrierHandle))) return errno.Posix.efault;
+    const manager = activeManager() orelse return errno.Posix.enosys;
+    // POSIX requires no particular bit pattern in the caller's uninitialized storage.
+    var handle: BarrierHandle = null;
+    manager.createBarrier(&handle, count) catch |err| return posixStatus(kernelStatus(err));
+    output.* = handle;
+    return 0;
+}
+
+fn pthreadBarrierDestroy(barrier: ?*BarrierHandle) callconv(abi.guest) i32 {
+    return posixStatus(scePthreadBarrierDestroy(barrier));
+}
+
+fn pthreadBarrierWait(barrier: ?*BarrierHandle) callconv(abi.guest) i32 {
+    const result = scePthreadBarrierWait(barrier);
+    return if (result == -1) result else posixStatus(result);
+}
+
 pub fn scePthreadBarrierInit(
     barrier: ?*BarrierHandle,
     _: ?*const anyopaque,
@@ -1645,7 +1666,7 @@ pub fn scePthreadBarrierInit(
 
 pub fn scePthreadBarrierDestroy(barrier: ?*BarrierHandle) callconv(abi.guest) i32 {
     const output = barrier orelse return KernelError.einval.raw();
-    if (!kernel_memory.isGuestRangeAccessible(@intFromPtr(output), @sizeOf(BarrierHandle))) {
+    if (!kernel_memory.isGuestRangeWritable(@intFromPtr(output), @sizeOf(BarrierHandle))) {
         return KernelError.einval.raw();
     }
     const manager = activeManager() orelse return KernelError.enosys.raw();
@@ -1787,6 +1808,9 @@ pub const exports = [_]symbols.Export{
     .{ .name = "scePthreadBarrierWait", .function = trace.wrap("scePthreadBarrierWait", &scePthreadBarrierWait), .expect_id = "t9vVyTglqHQ" },
     .{ .name = "scePthreadBarrierDestroy", .function = trace.wrap("scePthreadBarrierDestroy", &scePthreadBarrierDestroy), .expect_id = "HudB2Jv2MPY" },
     .{ .name = "scePthreadBarrierInit", .function = trace.wrap("scePthreadBarrierInit", &scePthreadBarrierInit), .expect_id = "5dgOEPsEGqw" },
+    .{ .name = "pthread_barrier_init", .function = trace.wrap("pthread_barrier_init", &pthreadBarrierInit), .expect_id = "ZsXLFtd2jqQ" },
+    .{ .name = "pthread_barrier_wait", .function = trace.wrap("pthread_barrier_wait", &pthreadBarrierWait), .expect_id = "CawZgCYqXWk" },
+    .{ .name = "pthread_barrier_destroy", .function = trace.wrap("pthread_barrier_destroy", &pthreadBarrierDestroy), .expect_id = "+Pqub9HZCPo" },
 
     .{ .name = "unknownSceLibcAtomicWait8", .function = trace.wrap("unknownSceLibcAtomicWait8", &unknownSceLibcAtomicWait8), .id_override = "dFym5b41JLU" },
     .{ .name = "unknownSceLibcAtomicWait16", .function = trace.wrap("unknownSceLibcAtomicWait16", &unknownSceLibcAtomicWait16), .id_override = "XgVs4jRehcY" },
@@ -1884,6 +1908,19 @@ const TestWaitBackend = struct {
         };
     }
 };
+
+test "POSIX barrier preserves the serial result and returns pthread errors directly" {
+    var context: TestContext = undefined;
+    try context.init();
+    defer context.deinit();
+    var handle: BarrierHandle = @ptrFromInt(0x1000);
+    try testing.expectEqual(errno.Posix.einval, pthreadBarrierInit(&handle, null, 0));
+    try testing.expectEqual(errno.ok, pthreadBarrierInit(&handle, null, 1));
+    try testing.expectEqual(@as(i32, -1), pthreadBarrierWait(&handle));
+    try testing.expectEqual(@as(i32, -1), pthreadBarrierWait(&handle));
+    try testing.expectEqual(errno.ok, pthreadBarrierDestroy(&handle));
+    try testing.expectEqual(errno.Posix.einval, pthreadBarrierWait(&handle));
+}
 
 test "unnamed SceLibcV2AtomicWait backends resolve Demon's Souls libc imports" {
     var db = symbols.Database{};

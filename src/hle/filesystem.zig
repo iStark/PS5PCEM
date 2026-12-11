@@ -2103,6 +2103,17 @@ pub fn stat(path: []const u8, out: *Stat) Error!void {
     return statAt(at_fdcwd, path, out, true);
 }
 
+pub fn checkAccess(raw: []const u8, mode: i32) Error!void {
+    if (mode & ~@as(i32, 7) != 0) return Error.InvalidArgument;
+    if (raw.len == 0) return Error.NotFound;
+    var storage: [maximum_path]u8 = undefined;
+    const path = try resolveAt(at_fdcwd, raw, &storage);
+    var info: Stat = undefined;
+    try statResolved(path, &info, true);
+    if (mode & 2 != 0 and mountOf(path) == .title and info.mode & 0o222 == 0) return Error.ReadOnly;
+    if (mode & 1 != 0 and info.mode & 0o170000 != mode_ifdir and info.mode & 0o111 == 0) return Error.ReadOnly;
+}
+
 pub fn statAt(fd: i32, raw: []const u8, out: *Stat, follow: bool) Error!void {
     var storage: [maximum_path]u8 = undefined;
     return statResolved(try resolveAt(fd, raw, &storage), out, follow);

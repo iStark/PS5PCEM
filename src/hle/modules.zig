@@ -29,6 +29,8 @@ pub const Module = struct {
     /// Registration id of the exports owned by this mapped image. Zero means
     /// the image publishes no dynamic symbols.
     export_module_id: u64 = 0,
+    /// POSIX handles can be closed while the owning graph keeps the image mapped.
+    dl_references: std.atomic.Value(u32) = .init(0),
     /// Entry points held until sceKernelLoadStartModule supplies the plug-in's
     /// actual argument block.
     init_functions: []const u64 = &.{},
@@ -104,6 +106,16 @@ pub fn resolveExport(handle: i32, name: []const u8) ?u64 {
     const resolver = export_resolver orelse return null;
     const context = export_resolver_context orelse return null;
     return resolver(context, module.export_module_id, name);
+}
+
+pub fn resolveProcessExport(name: []const u8) ?u64 {
+    if (resolveExport(executable_handle, name)) |address| return address;
+    for (modules) |*module| {
+        if (module.handle != executable_handle and !module.deferred_start) {
+            if (resolveExport(module.handle, name)) |address| return address;
+        }
+    }
+    return null;
 }
 
 /// Mount points a title uses to name its own files.

@@ -2271,6 +2271,11 @@ fn signalError(code: i32) i32 {
     return -1;
 }
 
+fn sigprocmask(how: i32, set: ?*const SignalSet, old: ?*SignalSet) callconv(abi.guest) i32 {
+    const status = threading.pthreadSigmask(how, set, old);
+    return if (status == 0) 0 else signalError(status);
+}
+
 fn signalSet(pointer: ?*SignalSet) ?*SignalSet {
     const set = pointer orelse return null;
     if (set != &interrupted_signals and !memory_api.isGuestRangeAccessible(@intFromPtr(set), @sizeOf(SignalSet))) return null;
@@ -2534,7 +2539,7 @@ pub const exports = [_]symbols.Export{
     .{ .name = "_nanosleep", .function = trace.wrap("_nanosleep", &nanosleep), .expect_id = "NhpspxdjEKU" },
     .{ .name = "_exit", .function = trace.wrap("_exit", &processExit), .expect_id = "6Z83sYWFlA8" },
     .{ .name = "sceKernelConvertLocaltimeToUtc", .function = trace.wrap("sceKernelConvertLocaltimeToUtc", &convertLocaltimeToUtc), .expect_id = "0NTHN1NKONI" },
-    .{ .name = "_sigprocmask", .function = trace.wrap("_sigprocmask", &compatSuccess), .expect_id = "6xVpy0Fdq+I" },
+    .{ .name = "_sigprocmask", .function = trace.wrap("_sigprocmask", &sigprocmask), .expect_id = "6xVpy0Fdq+I" },
     .{ .name = "getrusage", .function = trace.wrap("getrusage", &getrusage), .expect_id = "hHlZQUnlxSM" },
     .{ .name = "sceKernelGetProcessTime", .function = trace.wrap("sceKernelGetProcessTime", &getProcessTime), .expect_id = "4J2sUJmuHZQ" },
     .{ .name = "sceKernelConvertUtcToLocaltime", .function = trace.wrap("sceKernelConvertUtcToLocaltime", &convertUtcToLocaltime), .expect_id = "-o5uEDpN+oY" },
@@ -2623,7 +2628,7 @@ pub const posix_exports = [_]symbols.Export{
     .{ .name = "futimes", .function = trace.wrap("futimes", &posixUnsupported), .expect_id = "+0EDo7YzcoU" },
     .{ .name = "utimes", .function = trace.wrap("utimes", &posixUnsupported), .expect_id = "GDuV00CHrUg" },
     .{ .name = "sched_yield", .function = trace.wrap("sched_yield", &schedYield), .expect_id = "6XG4B33N09g" },
-    .{ .name = "inet_pton", .function = trace.wrap("inet_pton", &posixUnsupported), .expect_id = "4n51s0zEf0c" },
+    .{ .name = "inet_pton", .function = trace.wrap("inet_pton", &@import("kernel_libc.zig").inetPton), .expect_id = "4n51s0zEf0c" },
     .{ .name = "send", .function = trace.wrap("send", &posixSocketSend), .expect_id = "fZOeZIOEmLw" },
     .{ .name = "usleep", .function = trace.wrap("usleep", &usleep), .expect_id = "QcteRwbsnV0" },
     .{ .name = "sem_init", .function = trace.wrap("sem_init", &posixSemaphoreInit), .expect_id = "pDuPEf3m4fI" },

@@ -258,6 +258,7 @@ const ThreadBlock = struct {
 };
 
 const ThreadRecord = struct {
+    signal_mask: [4]u32 = @splat(0),
     block: ?ThreadBlock = null,
     stack_mapping_address: u64 = 0,
     stack_mapping_size: u64 = 0,
@@ -1000,6 +1001,9 @@ pub const Manager = struct {
     fn appendRecord(self: *Manager, record: *ThreadRecord) std.mem.Allocator.Error!void {
         self.lock.lock();
         defer self.lock.unlock();
+        if (!record.external) {
+            if (self.findRecordLocked(current_guest_thread)) |parent| record.signal_mask = parent.signal_mask;
+        }
         try self.threads.append(self.allocator, record);
     }
 
@@ -1466,6 +1470,60 @@ pub fn pthread_rename_np(handle: ThreadHandle, name: ?[*:0]const u8) callconv(ab
     return posixStatus(scePthreadRename(handle, name));
 }
 
+fn pthreadSetName(handle: ThreadHandle, name: ?[*:0]const u8) callconv(abi.guest) void {
+    const ptr = name orelse return;
+    const manager = activeManager() orelse return;
+    var buffer: [31]u8 = undefined;
+    var length: usize = 0;
+    while (length < buffer.len) : (length += 1) {
+        const address = std.math.add(usize, @intFromPtr(ptr), length) catch return;
+        if (!@import("kernel_memory.zig").isGuestRangeAccessible(address, 1)) return;
+        const byte = ptr[length];
+        if (byte == 0) break;
+        buffer[length] = byte;
+    }
+    _ = manager.setName(handle, buffer[0..length]);
+}
+
+fn pthreadGetCpuClockId(handle: ThreadHandle, out: ?*i32) callconv(abi.guest) i32 {
+    if (handle == null) return Posix.einval;
+    if (!@import("kernel_memory.zig").isGuestRangeWritable(@intFromPtr(out), @sizeOf(i32))) return Posix.efault;
+    const manager = activeManager() orelse return Posix.esrch;
+    if (manager.readScheduling(handle) == null) return Posix.esrch;
+    // The guest clock backend does not account CPU time per pthread.
+    return Posix.enotsup;
+}
+
+pub fn pthreadSigmask(how: i32, set: ?*const [4]u32, old: ?*[4]u32) callconv(abi.guest) i32 {
+    const mem = @import("kernel_memory.zig");
+    const manager = activeManager() orelse return Posix.esrch;
+    var requested: [4]u32 = undefined;
+    if (set) |p| {
+        if (how < 1 or how > 3) return Posix.einval;
+        if (!mem.isGuestRangeAccessible(@intFromPtr(p), @sizeOf(@TypeOf(requested)))) return Posix.efault;
+        requested = p.*;
+    }
+    if (old) |p| {
+        if (!mem.isGuestRangeWritable(@intFromPtr(p), @sizeOf(@TypeOf(requested)))) return Posix.efault;
+    }
+    manager.lock.lock();
+    defer manager.lock.unlock();
+    const record = manager.findRecordLocked(current_guest_thread) orelse return Posix.esrch;
+    if (old) |p| p.* = record.signal_mask;
+    if (set != null) {
+        for (&record.signal_mask, requested) |*word, bits| {
+            word.* = switch (how) {
+                1 => word.* | bits,
+                2 => word.* & ~bits,
+                else => bits,
+            };
+        }
+        // SIGKILL (9) and SIGSTOP (17) cannot be blocked.
+        record.signal_mask[0] &= ~@as(u32, (1 << 8) | (1 << 16));
+    }
+    return 0;
+}
+
 /// The identifier the operating system knows a thread by.
 ///
 /// Distinct from the pthread handle: a title uses this where it wants a number
@@ -1905,6 +1963,9 @@ pub const exports = [_]symbols.Export{
     .{ .name = "pthread_getthreadid_np", .function = trace.wrap("pthread_getthreadid_np", &scePthreadGetthreadid) },
     .{ .name = "scePthreadRename", .function = trace.wrap("scePthreadRename", &scePthreadRename), .expect_id = "GBUY7ywdULE" },
     .{ .name = "pthread_rename_np", .function = trace.wrap("pthread_rename_np", &pthread_rename_np), .expect_id = "9vyP6Z7bqzc" },
+    .{ .name = "pthread_set_name_np", .function = trace.wrap("pthread_set_name_np", &pthreadSetName), .expect_id = "oxMp8uPqa+U" },
+    .{ .name = "pthread_getcpuclockid", .function = trace.wrap("pthread_getcpuclockid", &pthreadGetCpuClockId), .expect_id = "nnoxZUHK+SA" },
+    .{ .name = "pthread_sigmask", .function = trace.wrap("pthread_sigmask", &pthreadSigmask), .expect_id = "JZKw5+Wrnaw" },
     .{ .name = "pthread_attr_setsolosched_np", .function = trace.wrap("pthread_attr_setsolosched_np", &pthread_attr_setsolosched_np), .expect_id = "2+pVfgiEd7A" },
     .{ .name = "pthread_cancel", .function = trace.wrap("pthread_cancel", &pthread_cancel), .expect_id = "0D4-FVvEikw" },
     .{ .name = "scePthreadCancel", .function = trace.wrap("scePthreadCancel", &scePthreadCancel), .expect_id = "qBDmpCyGssE" },
@@ -2243,6 +2304,35 @@ test "pthread cancellation state round trips independently for each guest thread
     try manager.enter(first.handle);
     try testing.expectEqual(errno.ok, scePthreadSetcancelstate(0, previous));
     try testing.expectEqual(@as(i32, 1), previous.*);
+}
+
+test "guest signal masks are inherited and exclude unmaskable signals" {
+    var space = try memory.AddressSpace.init(testing.allocator);
+    defer space.deinit();
+    var registry = loader.TlsRegistry{};
+    defer registry.deinit(testing.allocator);
+    var manager = testManager(&space, &registry);
+    defer manager.deinit();
+    attachManager(&manager);
+    defer attachManager(null);
+    const parent = try manager.prepareInitialThread("parent");
+    try manager.enter(parent.handle);
+    defer manager.leave();
+    var mask: [4]u32 = .{ 0x10101, 2, 0, 0 };
+    try testing.expectEqual(errno.ok, pthreadSigmask(3, &mask, null));
+    const child = try manager.allocateRecord(.{}, 1, 0, "child", false);
+    try manager.enter(@ptrCast(child));
+    try testing.expectEqual(errno.ok, pthreadSigmask(0, null, &mask));
+    try testing.expectEqual([4]u32{ 1, 2, 0, 0 }, mask);
+    try testing.expectEqual(errno.ok, pthreadSigmask(2, &mask, &mask));
+    try testing.expectEqual(errno.ok, pthreadSigmask(0, null, &mask));
+    try testing.expectEqual([4]u32{ 0, 0, 0, 0 }, mask);
+    try manager.enter(parent.handle);
+    try testing.expectEqual(errno.ok, pthreadSigmask(0, null, &mask));
+    try testing.expectEqual([4]u32{ 1, 2, 0, 0 }, mask);
+    pthreadSetName(parent.handle, "renamed");
+    const name = manager.currentName();
+    try testing.expectEqualStrings("renamed", std.mem.sliceTo(&name, 0));
 }
 
 test "invalid pthread cancellation state or output preserves the previous state" {

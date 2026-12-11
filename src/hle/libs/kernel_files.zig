@@ -504,7 +504,62 @@ pub fn posixFcntl(fd: i32, command: i32, argument: i32) callconv(abi.guest) i64 
     return result catch |err| if (err == Error.NotSupported) failNumber(errno.Posix.enotsup) else posixFail(err);
 }
 
+fn posixAccess(path: ?[*:0]const u8, mode: i32) callconv(abi.guest) i32 {
+    const name = spanOf(path) orelse {
+        runtime_api.setPosixErrno(errno.Posix.efault);
+        return -1;
+    };
+    filesystem.checkAccess(name, mode) catch |err| return @intCast(posixFail(err));
+    return 0;
+}
+
+const PollFd = extern struct { fd: i32, events: i16, revents: i16 };
+
+fn pollEvents(item: PollFd) i16 {
+    if (item.fd < 0) return 0;
+    if (item.fd == 1 or item.fd == 2) return item.events & 4;
+    const state = filesystem.descriptorReadiness(item.fd, 1) catch |err|
+        return if (err == error.BadDescriptor) 0x20 else 0x08;
+    var events: i16 = 0;
+    if (state.readable) events |= item.events & (1 | 0x40);
+    if (state.writable) events |= item.events & 4;
+    return events;
+}
+
+fn posixPoll(fds: ?[*]PollFd, count: u32, timeout_ms: i32) callconv(abi.guest) i32 {
+    if (count > filesystem.maximum_open_files + 3) return @intCast(posixFail(error.InvalidArgument));
+    const bytes = count * @sizeOf(PollFd);
+    const io = filesystem.attachedIo();
+    const deadline = if (timeout_ms > 0 and io != null)
+        std.Io.Clock.awake.now(io.?).nanoseconds + @as(i96, timeout_ms) * std.time.ns_per_ms
+    else
+        0;
+    while (true) {
+        if (!memory_api.isGuestRangeWritable(@intFromPtr(fds), bytes)) {
+            runtime_api.setPosixErrno(errno.Posix.efault);
+            return -1;
+        }
+        var ready: i32 = 0;
+        if (fds) |items| for (items[0..count]) |*item| {
+            item.revents = pollEvents(item.*);
+            if (item.revents != 0) ready += 1;
+        };
+        if (ready != 0 or timeout_ms == 0) return ready;
+        if (runtime_api.guestStopRequested()) {
+            runtime_api.setPosixErrno(errno.Posix.eintr);
+            return -1;
+        }
+        const clock_io = io orelse return @intCast(posixFail(error.NotAttached));
+        const quantum_us = 1000;
+        const remaining = if (timeout_ms < 0) quantum_us else @divFloor(deadline - std.Io.Clock.awake.now(clock_io).nanoseconds + std.time.ns_per_us - 1, std.time.ns_per_us);
+        if (remaining <= 0) return 0;
+        @import("../host_sleep.zig").sleepMicroseconds(@intCast(@min(remaining, quantum_us)));
+    }
+}
+
 pub const exports = [_]symbols.Export{
+    .{ .name = "poll", .function = trace.wrap("poll", &posixPoll), .expect_id = "ku7D4q1Y9PI" },
+    .{ .name = "access", .function = trace.wrap("access", &posixAccess), .expect_id = "8vE6Z6VEYyk" },
     .{ .name = "_fstatfs", .function = trace.wrap("_fstatfs", &posixFstatFs), .expect_id = "17Mfe1B3X6U" },
     .{ .name = "chdir", .function = trace.wrap("chdir", &posixChdir), .expect_id = "6mMQ1MSPW-Q" },
     .{ .name = "lstat", .function = trace.wrap("lstat", &posixLstat), .expect_id = "DRGXpDDh8Ng" },
@@ -577,6 +632,31 @@ pub fn register(db: *symbols.Database, gpa: std.mem.Allocator) symbols.Error!voi
 // ---------------------------------------------------------------------------
 
 const testing = std.testing;
+
+test "guest access follows mount permissions and poll reports each descriptor independently" {
+    var fixture = try Fixture.init();
+    defer fixture.deinit();
+    try testing.expectEqual(@as(i32, 0), posixAccess("/app0/data.bin", 4));
+    try testing.expectEqual(@as(i32, 0), posixAccess("/app0", 1));
+    try testing.expectEqual(@as(i32, -1), posixAccess("/app0/data.bin", 2));
+    try testing.expectEqual(@as(i32, -1), posixAccess("/app0/missing", 0));
+    filesystem.attachTemporaryData(fixture.tmp.dir);
+    defer filesystem.detachTemporaryData();
+    try testing.expectEqual(@as(i32, 0), posixAccess("/temp0/data.bin", 6));
+    const fd = kernelOpen("/app0/data.bin", filesystem.O.rdonly, 0);
+    try testing.expect(fd >= filesystem.first_descriptor);
+    defer _ = kernelClose(fd);
+    var items = [_]PollFd{
+        .{ .fd = fd, .events = 1, .revents = 99 },
+        .{ .fd = -1, .events = 1, .revents = 99 },
+        .{ .fd = 99999, .events = 0, .revents = 99 },
+        .{ .fd = 2, .events = 4, .revents = 99 },
+    };
+    try testing.expectEqual(@as(i32, 3), posixPoll(&items, items.len, 0));
+    for (items, [_]i16{ 1, 0, 0x20, 4 }) |item, want| try testing.expectEqual(want, item.revents);
+    try testing.expectEqual(@as(i32, -1), posixPoll(null, 1, 0));
+    try testing.expectEqual(@as(i32, 0), posixPoll(null, 0, 1));
+}
 
 test "reachability checks mounted files and global sync propagates host failures" {
     var fixture = try Fixture.init();

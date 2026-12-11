@@ -13,6 +13,8 @@ const kernel = @import("kernel_runtime.zig");
 const memory = @import("kernel_memory.zig");
 const threading = @import("kernel_threading.zig");
 const net = @import("bootstrap_services.zig");
+const modules = @import("../modules.zig");
+const filesystem = @import("../filesystem.zig");
 const Posix = errno.Posix;
 
 fn fail(reason: i32) i32 {
@@ -76,6 +78,7 @@ var libc_data: [2]std.atomic.Value(i32) = @splat(.init(0));
 
 pub fn reset() void {
     for (&libc_data) |*item| item.store(0, .release);
+    dl_message = null;
 }
 
 fn getLibcData(which: u32, out: ?*i32) callconv(abi.guest) i32 {
@@ -187,11 +190,238 @@ fn setIntervalTimer(which: i32, requested: ?*const IntervalTimer, previous: ?*In
     return 0;
 }
 
+threadlocal var dl_message: ?[*:0]const u8 = null;
+
+fn dlError() callconv(abi.guest) ?[*:0]const u8 {
+    const message = dl_message;
+    dl_message = null;
+    return message;
+}
+
+fn dlOpen(path: ?[*:0]const u8, mode: i32) callconv(abi.guest) usize {
+    // The guest graph is eagerly relocated. Both binding modes use that graph.
+    if (mode != 1 and mode != 2) {
+        dl_message = "Unsupported binding mode";
+        return 0;
+    }
+    var storage: [filesystem.maximum_path + 1]u8 = undefined;
+    const found = if (path) |raw| blk: {
+        const name = kernel.readGuestCString(@intFromPtr(raw), &storage) orelse break :blk null;
+        break :blk modules.findByPath(name);
+    } else modules.findByHandle(modules.executable_handle);
+    const module = found orelse {
+        dl_message = "Module is not mapped in the guest";
+        return 0;
+    };
+    if (module.handle < 0 or (module.deferred_start and module.start_state.load(.acquire) != 2)) {
+        dl_message = "Module has not been initialized";
+        return 0;
+    }
+    var refs = module.dl_references.load(.acquire);
+    while (refs != std.math.maxInt(u32)) {
+        refs = module.dl_references.cmpxchgWeak(refs, refs + 1, .acq_rel, .acquire) orelse
+            return @as(usize, @intCast(module.handle)) + 1;
+    }
+    dl_message = "Too many open module handles";
+    return 0;
+}
+
+fn dlModule(handle: usize) ?*modules.Module {
+    if (handle == 0) return null;
+    return modules.findByHandle(std.math.cast(i32, handle - 1) orelse return null);
+}
+
+fn dlClose(handle: usize) callconv(abi.guest) i32 {
+    if (dlModule(handle)) |module| {
+        var refs = module.dl_references.load(.acquire);
+        while (refs != 0) {
+            refs = module.dl_references.cmpxchgWeak(refs, refs - 1, .acq_rel, .acquire) orelse return 0;
+        }
+    }
+    dl_message = "Invalid module handle";
+    return -1;
+}
+
+fn dlSym(handle: usize, symbol: ?[*:0]const u8) callconv(abi.guest) usize {
+    const module = dlModule(handle) orelse {
+        dl_message = "Invalid module handle";
+        return 0;
+    };
+    if (module.dl_references.load(.acquire) == 0) {
+        dl_message = "Invalid module handle";
+        return 0;
+    }
+    var storage: [512]u8 = undefined;
+    const name = kernel.readGuestCString(@intFromPtr(symbol), &storage) orelse {
+        dl_message = "Invalid symbol name";
+        return 0;
+    };
+    const address = if (module.handle == modules.executable_handle)
+        modules.resolveProcessExport(name)
+    else
+        modules.resolveExport(module.handle, name);
+    return address orelse {
+        dl_message = "Symbol is not exported by the guest module";
+        return 0;
+    };
+}
+
+fn system(command: ?[*:0]const u8) callconv(abi.guest) i32 {
+    return if (command == null) 0 else unsupported();
+}
+
+fn kill(pid: i32, signal: i32) callconv(abi.guest) i32 {
+    if (signal < 0 or signal > 128) return fail(Posix.einval);
+    if (pid != info.process_id and pid != 0 and pid != -info.process_id) return fail(Posix.esrch);
+    return if (signal == 0) 0 else unsupported();
+}
+
+const open_max = filesystem.maximum_open_files + 3;
+
+fn sysconf(selector: i32) callconv(abi.guest) i64 {
+    return switch (selector) {
+        2 => 1, // _SC_CHILD_MAX / RLIMIT_NPROC
+        3 => 128, // _SC_CLK_TCK
+        5 => open_max,
+        47 => memory.page_size,
+        57, 58 => @popCount(threading.default_affinity_mask),
+        121 => memory.total_memory_size / memory.page_size,
+        else => fail(Posix.einval),
+    };
+}
+
+const ResourceLimit = extern struct { current: u64, maximum: u64 };
+
+fn getrlimit(resource: i32, out: ?*ResourceLimit) callconv(abi.guest) i32 {
+    const limit: u64 = switch (resource) {
+        6 => 0, // No lockable guest memory.
+        7 => 1, // Single guest process.
+        8 => open_max,
+        else => return fail(Posix.einval),
+    };
+    const p = out orelse return fail(Posix.efault);
+    if (!memory.isGuestRangeWritable(@intFromPtr(p), @sizeOf(ResourceLimit))) return fail(Posix.efault);
+    p.* = .{ .current = limit, .maximum = limit };
+    return 0;
+}
+
+fn madvise(address: usize, length: usize, advice: i32) callconv(abi.guest) i32 {
+    if (address % memory.page_size != 0 or advice < 0) return fail(Posix.einval);
+    if (advice > 3) return fail(Posix.enotsup);
+    if (length == 0) return 0;
+    const space = memory.attachedAddressSpace() orelse return fail(Posix.enomem);
+    if (!space.isMapped(address, length)) return fail(Posix.enomem);
+    // NORMAL, RANDOM, SEQUENTIAL and WILLNEED are optional paging hints.
+    return 0;
+}
+
+fn tcGetAttr(fd: i32, _: ?*anyopaque) callconv(abi.guest) i32 {
+    if (fd < 0) return fail(Posix.ebadf);
+    if (fd > 2) _ = filesystem.descriptorFlags(fd, null) catch return fail(Posix.ebadf);
+    return fail(Posix.enotty);
+}
+
+fn tcSetAttr(fd: i32, _: i32, _: ?*const anyopaque) callconv(abi.guest) i32 {
+    return tcGetAttr(fd, null);
+}
+
+fn guestString(pointer: ?[*:0]const u8, limit: usize) error{ BadAddress, TooLong }![]const u8 {
+    const p = pointer orelse return error.BadAddress;
+    const bytes: [*]const u8 = @ptrCast(p);
+    if (limit > std.math.maxInt(usize) - @intFromPtr(p)) return error.BadAddress;
+    var offset: usize = 0;
+    while (offset < limit) {
+        const address = @intFromPtr(p) + offset;
+        const count = @min(4096 - address % 4096, limit - offset);
+        if (!memory.isGuestRangeAccessible(address, count)) return error.BadAddress;
+        if (std.mem.indexOfScalar(u8, bytes[offset..][0..count], 0)) |end| return bytes[0 .. offset + end];
+        offset += count;
+    }
+    return error.TooLong;
+}
+
+pub fn inetPton(family: i32, source: ?[*:0]const u8, destination: ?[*]u8) callconv(abi.guest) i32 {
+    const length: usize = switch (family) {
+        2 => 4,
+        28 => 16,
+        else => return fail(Posix.eafnosupport),
+    };
+    const text = guestString(source, 46) catch |err| return if (err == error.TooLong) 0 else fail(Posix.efault);
+    var bytes: [16]u8 = undefined;
+    if (length == 4) {
+        bytes[0..4].* = (std.Io.net.Ip4Address.parse(text, 0) catch return 0).bytes;
+    } else {
+        bytes = (std.Io.net.Ip6Address.parse(text, 0) catch return 0).bytes;
+    }
+    const dest = destination orelse return fail(Posix.efault);
+    if (!memory.isGuestRangeWritable(@intFromPtr(dest), length)) return fail(Posix.efault);
+    @memcpy(dest[0..length], bytes[0..length]);
+    return 1;
+}
+
+const SoftwareVersion = extern struct { size: u64, text: [28]u8, version: u32 };
+
+fn getSystemSwVersion(out: ?*SoftwareVersion) callconv(abi.guest) i32 {
+    const p = out orelse return 0;
+    if (!memory.isGuestRangeWritable(@intFromPtr(p), @sizeOf(SoftwareVersion))) return errno.KernelError.efault.raw();
+    p.text = @splat(0);
+    _ = std.fmt.bufPrint(&p.text, "{X:0>2}.{X:0>3}.{X:0>3}", .{
+        info.sdk_version >> 24, (info.sdk_version >> 16) & 0xff, info.sdk_version & 0xffff,
+    }) catch unreachable;
+    p.version = info.sdk_version;
+    return 0;
+}
+
+fn debugOutText(channel: i32, raw: ?[*:0]const u8) callconv(abi.guest) i32 {
+    if (channel < 0) return errno.KernelError.einval.raw();
+    const message = guestString(raw, 65536) catch |err| return switch (err) {
+        error.BadAddress => errno.KernelError.efault.raw(),
+        error.TooLong => errno.KernelError.enametoolong.raw(),
+    };
+    std.log.info("guest debug[{d}] {f}", .{ channel, std.zig.fmtString(message) });
+    return 0;
+}
+
+fn notification(device: i32, request: ?[*]const u8, size: usize, flags: i32) callconv(abi.guest) i32 {
+    if (device < 0 or size != 3120) return errno.KernelError.einval.raw();
+    const p = request orelse return errno.KernelError.efault.raw();
+    if (!memory.isGuestRangeAccessible(@intFromPtr(p), size)) return errno.KernelError.efault.raw();
+    const kind = std.mem.readInt(u32, p[0..4], .little);
+    if (device != 0 or flags != 0 or (kind != 0 and kind != 5) or p[44] != 0) return errno.KernelError.enotsup.raw();
+    const message = p[45..][0..1024];
+    const end = std.mem.indexOfScalar(u8, message, 0) orelse return errno.KernelError.einval.raw();
+    std.log.info("guest notification: {f}", .{std.zig.fmtString(message[0..end])});
+    return 0;
+}
+
 fn entry(comptime name: []const u8, comptime id: []const u8, comptime function: anytype) symbols.Export {
     return .{ .name = name, .expect_id = id, .function = trace.wrap(name, function) };
 }
 
 const exports = [_]symbols.Export{
+    entry("__inet_pton", "fyPeCKJ94Hg", &inetPton),
+    entry("sceKernelGetSystemSwVersion", "Mv1zUObHvXI", &getSystemSwVersion),
+    entry("sceKernelSendNotificationRequest", "zl7hupSO0C0", &notification),
+    entry("sceKernelDebugOutText", "9JYNqN6jAKI", &debugOutText),
+    entry("dlopen", "UteVS6B1ZrU", &dlOpen),
+    entry("dlclose", "oiT0vgzmW0M", &dlClose),
+    entry("dlsym", "biY+kcVB5D4", &dlSym),
+    entry("dlerror", "ucFJiTO1EUw", &dlError),
+    entry("system", "Jc6E7N+dHz0", &system),
+    entry("kill", "W0xkN0+ZkCE", &kill),
+    entry("geteuid", "tvpHe5kBO4E", &getGroup),
+    entry("getegid", "72rYuYoDTWk", &getGroup),
+    entry("issetugid", "AxUhC3zNrhk", &retailMode),
+    entry("sysconf", "mkawd0NA9ts", &sysconf),
+    entry("getrlimit", "Wh7HbV7JFqc", &getrlimit),
+    entry("tcgetattr", "5kBfZ40bAuk", &tcGetAttr),
+    entry("tcsetattr", "La7xW-jcZwQ", &tcSetAttr),
+    entry("madvise", "Jahsnh4KKkg", &madvise),
+    entry("mlock", "mTBZfEal2Bw", &unsupported),
+    entry("sigaction", "KiJEPEWRyUY", &unsupported),
+    entry("getcontext", "dar03AOn+nM", &unsupported),
+    entry("pipe", "-Jp7F+pXxNg", &unsupported),
+    entry("socketpair", "MZb0GKT3mo8", &unsupported),
     entry("_execve", "-3nj+K1elI0", &unsupported),
     entry("_execvpe", "ScfDTOqLOMw", &unsupported),
     entry("fork", "cjt-4ySmYTs", &unsupported),
@@ -244,4 +474,69 @@ test "libc process data is per selector and sysctl respects the caller buffer" {
     try std.testing.expectEqual(@as(i32, -1), sysctl(&key, 2, &bytes, &len, null, 0));
     try std.testing.expectEqualSlices(u8, &.{ 0xaa, 0xaa }, bytes[2..]);
     try std.testing.expectEqual(@as(i32, -1), setEffectiveId(0));
+}
+
+test "guest software version and resource queries respect the output bounds" {
+    const expect = std.testing.expectEqual;
+    var versions: [2]SoftwareVersion = undefined;
+    @memset(std.mem.asBytes(&versions), 0xaa);
+    versions[0].size = @sizeOf(SoftwareVersion);
+    try expect(@as(i32, 0), getSystemSwVersion(&versions[0]));
+    try expect(@as(u64, 40), versions[0].size);
+    try expect(info.sdk_version, versions[0].version);
+    try std.testing.expectEqualStrings("05.000.000", std.mem.sliceTo(&versions[0].text, 0));
+    try std.testing.expect(std.mem.allEqual(u8, std.mem.asBytes(&versions[1]), 0xaa));
+    var limit: ResourceLimit = undefined;
+    try expect(@as(i32, 0), getrlimit(8, &limit));
+    try expect(sysconf(5), @as(i64, @intCast(limit.current)));
+    try expect(@as(i64, memory.page_size), sysconf(47));
+    try expect(@as(i32, 0), system(null));
+    try expect(@as(i32, 0), kill(info.process_id, 0));
+    try expect(@as(i32, -1), kill(info.process_id + 1, 0));
+    try expect(@as(i32, -1), tcGetAttr(1, null));
+    try expect(errno.KernelError.einval.raw(), notification(0, null, 4, 0));
+}
+
+test "guest inet_pton writes network byte order only for valid literals" {
+    var bytes: [17]u8 = @splat(0xaa);
+    try std.testing.expectEqual(@as(i32, 0), inetPton(2, "192.0.2.999", &bytes));
+    try std.testing.expect(std.mem.allEqual(u8, &bytes, 0xaa));
+    try std.testing.expectEqual(@as(i32, 1), inetPton(2, "192.0.2.1", &bytes));
+    try std.testing.expectEqualSlices(u8, &.{ 192, 0, 2, 1 }, bytes[0..4]);
+    try std.testing.expect(std.mem.allEqual(u8, bytes[4..], 0xaa));
+    try std.testing.expectEqual(@as(i32, 1), inetPton(28, "::ffff:192.0.2.1", &bytes));
+    try std.testing.expectEqualSlices(u8, &.{ 0xff, 0xff, 192, 0, 2, 1, 0xaa }, bytes[10..]);
+    try std.testing.expectEqual(@as(i32, -1), inetPton(999, "::1", &bytes));
+    try std.testing.expectEqual(@as(i32, -1), inetPton(28, "::1", null));
+}
+
+test "POSIX module handles refer to mapped guest exports and track opens" {
+    const lookup = struct {
+        fn resolve(_: *anyopaque, id: u64, name: []const u8) ?u64 {
+            return if (id == 2 and std.mem.eql(u8, name, "example")) 0x2100 else null;
+        }
+    };
+    var images = [_]modules.Module{
+        .{ .handle = 0, .path = "eboot.bin", .load_bias = 0x1000, .start = 0x1000, .end = 0x2000 },
+        .{ .handle = 7, .path = "module.prx", .load_bias = 0x2000, .start = 0x2000, .end = 0x3000, .export_module_id = 2 },
+    };
+    modules.attach(&images);
+    defer modules.detach();
+    defer reset();
+    modules.attachExportResolver(&images, lookup.resolve);
+    try std.testing.expectEqual(@as(usize, 0), dlOpen("missing.prx", 2));
+    try std.testing.expect(dlError() != null);
+    try std.testing.expect(dlError() == null);
+    const main_image = dlOpen(null, 2);
+    try std.testing.expect(main_image != 0);
+    try std.testing.expectEqual(@as(usize, 0x2100), dlSym(main_image, "example"));
+    try std.testing.expectEqual(@as(i32, 0), dlClose(main_image));
+    const handle = dlOpen("/app0/module.prx", 1);
+    try std.testing.expect(handle != 0);
+    try std.testing.expectEqual(handle, dlOpen("module.prx", 2));
+    try std.testing.expectEqual(@as(i32, 0), dlClose(handle));
+    try std.testing.expectEqual(@as(usize, 0x2100), dlSym(handle, "example"));
+    try std.testing.expectEqual(@as(i32, 0), dlClose(handle));
+    try std.testing.expectEqual(@as(usize, 0), dlSym(handle, "example"));
+    try std.testing.expectEqual(@as(i32, -1), dlClose(handle));
 }
