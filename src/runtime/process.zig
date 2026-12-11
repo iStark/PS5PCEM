@@ -45,6 +45,19 @@ pub const Layout = struct {
     params: EntryParams,
 };
 
+/// The libc allocator uses the 0x40-byte prefix of both parameter blocks.
+/// Older or minimal executables can omit these fields entirely.
+pub fn hasLibcHeapParams(space: *memory.AddressSpace, range: memory.Range) memory.Error!bool {
+    const Prefix = extern struct { size: u64, reserved: [6]u64, libc_params: u64 };
+    if (range.len() < @sizeOf(Prefix)) return false;
+    var header: Prefix = undefined;
+    try space.read(range.start, std.mem.asBytes(&header));
+    if (header.size < @sizeOf(Prefix) or header.libc_params == 0) return false;
+    var size: u64 = undefined;
+    try space.read(header.libc_params, std.mem.asBytes(&size));
+    return size >= 0x40;
+}
+
 pub fn buildEntryLayout(
     address_space: *memory.AddressSpace,
     stack_address: u64,

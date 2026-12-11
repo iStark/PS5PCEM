@@ -26,6 +26,7 @@ pub const ModuleGraphOptions = module_graph.Options;
 pub const Error = error{
     AlreadyInitialized,
     NotInitialized,
+    LibcHeapInitializationFailed,
 } || memory.Error || hle.symbols.Error || loader.elf.Error || loader.dynamic.Error ||
     loader.image_loader.Error || hle.libs.kernel_threading.Error ||
     hle.libs.kernel_sync.Error || cpu.Error || process.Error || std.mem.Allocator.Error;
@@ -446,6 +447,7 @@ pub const Runtime = struct {
         }
 
         if (!executable.preinitializers_ran) {
+            try self.initializeLibcHeap(prepared, executable, options.modules);
             try self.runInitializerList(prepared, executable.preinit_functions.items);
             executable.preinitializers_ran = true;
         }
@@ -481,6 +483,50 @@ pub const Runtime = struct {
 
     fn ownsImage(self: *Runtime, image: *const loader.MappedImage) bool {
         return image.address_space == &self.address_space.?;
+    }
+
+    fn firmwareExport(self: *Runtime, image: *const loader.MappedImage, comptime library: []const u8, comptime name: []const u8) ?u64 {
+        const provider = image.guest_export_module orelse return null;
+        const id = comptime id: {
+            @setEvalBranchQuota(10_000);
+            break :id hle.nid.fromName(name);
+        };
+        return self.guest_exports.resolveInNamespace(provider.id, &id, .func, .{ .module = library, .library = library });
+    }
+
+    /// With HLE libkernel, the runtime owns the two libc allocator calls which
+    /// normally precede application and library constructors. DT_INIT alone
+    /// initializes streams and locks but leaves strdup's default heap empty.
+    fn initializeLibcHeap(self: *Runtime, prepared: hle.libs.kernel_threading.PreparedThread, executable: *loader.MappedImage, modules: []const *loader.MappedImage) Error!void {
+        const params = executable.process_param_range orelse return;
+        for (modules) |image| {
+            if (self.firmwareExport(image, "libkernel", "sceKernelGetProcParam") != null) return;
+        }
+        for (modules) |image| {
+            const init_heap = self.firmwareExport(image, "libSceLibcInternal", "_malloc_init") orelse continue;
+            if (!try process.hasLibcHeapParams(executable.address_space, params)) return;
+            switch (image.libc_heap_startup) {
+                .ready => return,
+                .failed => return error.LibcHeapInitializationFailed,
+                .pending => {},
+            }
+            // A hook can install allocator callbacks before failing. Replaying
+            // it against the same image would reinitialize live allocator state.
+            image.libc_heap_startup = .failed;
+            const primitive = self.firmwareExport(image, "libSceLibcInternal", "_sceLibcInternalPrimitiveMallocInit");
+            for ([_]?u64{ primitive, init_heap }) |optional| {
+                const entry = optional orelse continue;
+                self.last_dispatch_entry = entry;
+                const result = try self.cpu_dispatcher.dispatchInitializer(prepared, entry, &.{});
+                const status: i32 = @bitCast(@as(u32, @truncate(result)));
+                if (status != 0) {
+                    std.debug.print("libc heap initializer at 0x{x} returned {d}\n", .{ entry, status });
+                    return error.LibcHeapInitializationFailed;
+                }
+            }
+            image.libc_heap_startup = .ready;
+            return;
+        }
     }
 
     fn runInitializerList(
@@ -735,6 +781,7 @@ const ProcessTestBridge = struct {
     final_arguments: [cpu.maximum_arguments]u64 = [_]u64{0} ** cpu.maximum_arguments,
     final_argument_count: u8 = 0,
     final_stack_pointer: ?u64 = null,
+    heap_result: u32 = 0,
 
     fn execute(raw: ?*anyopaque, request: cpu.ExecuteRequest) cpu.ExecutionError!u64 {
         const self: *ProcessTestBridge = @ptrCast(@alignCast(raw.?));
@@ -742,6 +789,7 @@ const ProcessTestBridge = struct {
         self.entries[self.count] = request.entry_point;
         self.kinds[self.count] = request.kind;
         self.count += 1;
+        if (request.kind == .module_initializer and request.argument_count == 0) return self.heap_result;
         if (request.kind == .module_initializer and
             (request.argument_count != 3 or request.arguments[0] != 0 or
                 request.arguments[1] != 0 or request.arguments[2] != 0))
@@ -1025,6 +1073,65 @@ test "process dispatch leaves executable initialization to its CRT entry" {
     _ = try runtime.dispatchProcess(prepared, &executable, .{ .modules = &.{&module} });
     try testing.expectEqual(@as(usize, 1), bridge.count);
     try testing.expectEqual(@as(u64, 0x400), bridge.entries[0]);
+}
+
+test "process starts the mapped libc heap once before guest constructors" {
+    var runtime = Runtime{};
+    try runtime.init(testing.allocator);
+    defer runtime.deinit();
+    var bridge = ProcessTestBridge{};
+    try runtime.enableCpuDispatcher(testing.io, bridge.bridge());
+    const space = &runtime.address_space.?;
+    const base = memory.system_managed.start;
+    try space.mapFixed(base, memory.page_size, .read_write, .module, null);
+    try space.writeInt(u64, base, 0x60);
+    try space.writeInt(u64, base + 0x38, base + 0x100);
+    try space.writeInt(u64, base + 0x100, 0xa8);
+    var main = loader.MappedImage{
+        .address_space = space,
+        .allocator = testing.allocator,
+        .load_bias = 0,
+        .entry_point = 0x400,
+        .relocation_stats = .{},
+        .process_param_range = .{ .start = base, .end = base + 0x60 },
+    };
+    defer main.deinit();
+    try main.preinit_functions.append(testing.allocator, 0x101);
+    var libc = loader.MappedImage{
+        .address_space = space,
+        .allocator = testing.allocator,
+        .load_bias = 0,
+        .entry_point = 0x200,
+        .relocation_stats = .{},
+        .guest_export_registry = &runtime.guest_exports,
+    };
+    defer libc.deinit();
+    try libc.init_functions.append(testing.allocator, 0x201);
+    const name = "libSceLibcInternal";
+    const primitive = hle.nid.fromName("_sceLibcInternalPrimitiveMallocInit");
+    const application = hle.nid.fromName("_malloc_init");
+    libc.guest_export_module = try runtime.guest_exports.register(testing.allocator, &.{
+        .{ .module = name, .library = "other", .library_version = 1, .id = &application, .symbol_type = .func, .address = 0x999 },
+        .{ .module = name, .library = name, .library_version = 1, .id = &primitive, .symbol_type = .func, .address = 0x80 },
+        .{ .module = name, .library = name, .library_version = 1, .id = &application, .symbol_type = .func, .address = 0x90 },
+    });
+    const prepared = try runtime.prepareInitialThread("libc-startup");
+    defer runtime.releaseInitialThread(prepared.handle) catch {};
+    const options = ProcessOptions{ .modules = &.{&libc} };
+    _ = try runtime.dispatchProcess(prepared, &main, options);
+    try testing.expectEqualSlices(u64, &.{ 0x80, 0x90, 0x101, 0x201, 0x400 }, bridge.entries[0..bridge.count]);
+    _ = try runtime.dispatchProcess(prepared, &main, options);
+    try testing.expectEqual(@as(usize, 6), bridge.count);
+    try testing.expectEqual(@as(u64, 0x400), bridge.entries[5]);
+
+    // A partially initialized heap must never be started a second time.
+    main.preinitializers_ran = false;
+    libc.libc_heap_startup = .pending;
+    bridge.count = 0;
+    bridge.heap_result = 22;
+    try testing.expectError(error.LibcHeapInitializationFailed, runtime.dispatchProcess(prepared, &main, options));
+    try testing.expectError(error.LibcHeapInitializationFailed, runtime.dispatchProcess(prepared, &main, options));
+    try testing.expectEqualSlices(u64, &.{0x80}, bridge.entries[0..bridge.count]);
 }
 
 test "native process entry reads argc from the generated parameter block" {

@@ -195,6 +195,12 @@ pub const Registry = struct {
         id: []const u8,
         symbol_type: symbols.Type,
     ) ?u64 {
+        return self.resolveInNamespace(module_id, id, symbol_type, null);
+    }
+
+    pub const Namespace = struct { library: []const u8, module: []const u8 };
+
+    pub fn resolveInNamespace(self: *Registry, module_id: u64, id: []const u8, symbol_type: symbols.Type, namespace: ?Namespace) ?u64 {
         if (module_id == 0) return null;
         self.lock.lock();
         defer self.lock.unlock();
@@ -202,6 +208,10 @@ pub const Registry = struct {
             if (module.id != module_id) continue;
             for (module.exports.items) |symbol| {
                 if (symbol.symbol_type == symbol_type and std.mem.eql(u8, symbol.id, id)) {
+                    if (namespace) |ns| {
+                        if (!std.mem.eql(u8, symbol.library, ns.library) or
+                            !std.mem.eql(u8, symbol.module, ns.module)) continue;
+                    }
                     return symbol.address;
                 }
             }

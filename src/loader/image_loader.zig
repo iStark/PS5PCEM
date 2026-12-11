@@ -53,6 +53,7 @@ pub const MappedImage = struct {
     init_functions: std.ArrayList(u64) = .empty,
     preinitializers_ran: bool = false,
     initializers_ran: bool = false,
+    libc_heap_startup: enum { pending, ready, failed } = .pending,
 
     /// Releases every committed range while retaining the process-wide outer
     /// address-space reservation.
@@ -94,6 +95,7 @@ pub const MappedImage = struct {
         self.process_param_range = null;
         self.preinitializers_ran = false;
         self.initializers_ran = false;
+        self.libc_heap_startup = .pending;
     }
 
     fn unregisterTls(self: *MappedImage) void {

@@ -235,8 +235,12 @@ fn getAppInfo() callconv(abi.guest) i32 {
 ///
 /// The ordinary game category. Titles branch on this to disable features that
 /// only apply to system applications.
-fn getAppCategoryType() callconv(abi.guest) i32 {
-    return 0;
+fn getAppCategoryType(pid: i32, out: ?*u32) callconv(abi.guest) i32 {
+    const category = out orelse return KernelError.einval.raw();
+    if (pid != 0 and pid != process_id) return KernelError.esrch.raw();
+    if (!@import("kernel_memory.zig").isGuestRangeWritable(@intFromPtr(category), @sizeOf(u32))) return KernelError.efault.raw();
+    category.* = 0;
+    return errno.ok;
 }
 
 fn kernelReadTsc() callconv(abi.guest) u64 {
@@ -298,6 +302,11 @@ test "machine facts are reported consistently" {
     try testing.expectEqual(@as(i32, 0), titleWorkaroundIsEnabled());
     try testing.expectEqual(process_id, getPid());
     try testing.expectEqual(user_id, getUid());
+    var category: u32 = 0xffffffff;
+    try testing.expectEqual(KernelError.esrch.raw(), getAppCategoryType(process_id + 1, &category));
+    try testing.expectEqual(@as(u32, 0xffffffff), category);
+    try testing.expectEqual(errno.ok, getAppCategoryType(getPid(), &category));
+    try testing.expectEqual(@as(u32, 0), category);
     try testing.expect(getPid() != 0);
 
     var mode: i32 = -1;
