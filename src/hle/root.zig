@@ -39,6 +39,7 @@ pub const libs = struct {
     pub const kernel_ioctl = @import("libs/kernel_ioctl.zig");
     pub const agc = @import("libs/agc.zig");
     pub const agc_submit = @import("libs/agc_submit.zig");
+    pub const shader_transcode = @import("libs/shader_transcode.zig");
     pub const kernel_aio = @import("libs/kernel_aio.zig");
     pub const kernel_mapper = @import("libs/kernel_mapper.zig");
     pub const kernel_files = @import("libs/kernel_files.zig");
@@ -81,6 +82,7 @@ pub fn registerAll(db: *Database, gpa: @import("std").mem.Allocator) symbols.Err
     try libs.agc.register(db, gpa);
     try libs.kernel_aio.register(db, gpa);
     try libs.kernel_mapper.register(db, gpa);
+    try libs.shader_transcode.register(db, gpa);
     try libs.bootstrap_services.register(db, gpa);
     try libs.cxx_abi.register(db, gpa);
     try libs.dialogs.register(db, gpa);
@@ -143,6 +145,7 @@ test {
     _ = libs.psml;
     _ = libs.agc;
     _ = libs.agc_submit;
+    _ = libs.shader_transcode;
     _ = libs.kernel_aio;
     _ = libs.kernel_mapper;
     _ = libs.kernel_files;

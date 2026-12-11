@@ -222,6 +222,17 @@ fn copyMapperParams(output: *align(1) [7]u64, size: u64) i32 {
     return errno.ok;
 }
 
+// AGC submits this range to AMM before clearing its semaphore pages and
+// passing the range on to the graphics driver. Only guest mappings qualify;
+// a writable host allocation is not semaphore storage in the guest.
+fn validateSemaphoreMemory(address: u64, size: u64) callconv(abi.guest) i32 {
+    if ((address | size) % memory.page_size != 0) return E.einval.raw();
+    if (size == 0) return errno.ok;
+    const space = memory.attachedAddressSpace() orelse return E.enxio.raw();
+    if (!space.isWritable(address, size)) return E.efault.raw();
+    return errno.ok;
+}
+
 // Export adapters below retain the actual seventh/eighth guest
 // arguments; GPU-mask writers must not accidentally read the output-size
 // pointer from a different stack slot.
@@ -304,10 +315,42 @@ pub const exports = [_]symbols.Export{
     .{ .name = "sceKernelGiveDirectMemoryToMapper", .function = trace.wrap("sceKernelGiveDirectMemoryToMapper", &giveDirectMemory), .expect_id = "H59T7YvKI5M" },
     .{ .name = "sceKernelMapperGetParam", .function = trace.wrap("sceKernelMapperGetParam", &getParam), .expect_id = "1yXS+iqB3wQ" },
     .{ .name = "sceKernelMapperGetParamForAgc", .function = trace.wrap("sceKernelMapperGetParamForAgc", &getParamForAgc), .expect_id = "aj7wRdAWFeM" },
+    .{ .name = "libkernel:qSleeVC6lwI", .function = trace.wrap("libkernel:qSleeVC6lwI", &validateSemaphoreMemory), .id_override = "qSleeVC6lwI" },
 };
 
 pub fn register(db: *symbols.Database, gpa: std.mem.Allocator) symbols.Error!void {
     try db.addLibrary(gpa, .{ .name = "libkernel", .version = 1 }, .{ .name = "libkernel", .version_major = 1, .version_minor = 1 }, &exports);
+}
+
+test "AGC semaphore storage must cover complete writable guest pages" {
+    var db = symbols.Database{};
+    defer db.deinit(std.testing.allocator);
+    try register(&db, std.testing.allocator);
+    const entry = db.find(.{
+        .id = "qSleeVC6lwI".*,
+        .library = .{ .name = "libkernel" },
+        .module = .{ .name = "libkernel" },
+        .type = .function,
+    }) orelse return error.MissingExport;
+    const validate: @TypeOf(&validateSemaphoreMemory) = @ptrFromInt(entry.address);
+    const base = host.user.start;
+    const page = memory.page_size;
+    var space = try host.AddressSpace.initWithDirectMemory(std.testing.allocator, 4 * page);
+    defer space.deinit();
+    memory.attachAddressSpace(&space);
+    defer memory.attachAddressSpace(null);
+    try space.mapFixed(base, page, .read_write, .direct_memory, 0);
+    try space.mapFixed(base + page, page, .read_write, .direct_memory, page);
+    try std.testing.expectEqual(errno.ok, validate(base, 2 * page));
+    try std.testing.expectEqual(errno.ok, validate(0, 0));
+    try std.testing.expectEqual(E.einval.raw(), validate(base + 1, page));
+    try std.testing.expectEqual(E.einval.raw(), validate(base, page - 1));
+    try std.testing.expectEqual(E.efault.raw(), validate(base, 3 * page));
+    try std.testing.expectEqual(E.efault.raw(), validate(std.math.maxInt(u64) - page + 1, page));
+    try space.protect(base + page, page, .read_only);
+    try std.testing.expectEqual(E.efault.raw(), validate(base, 2 * page));
+    try space.reserveFixed(base + 2 * page, page);
+    try std.testing.expectEqual(E.efault.raw(), validate(base + 2 * page, page));
 }
 
 test "AGC reads the mapper windows through a byte-sized versioned record" {

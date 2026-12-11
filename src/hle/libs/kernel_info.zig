@@ -250,6 +250,11 @@ fn kernelGetTscFrequency() callconv(abi.guest) u64 {
 pub const exports = [_]symbols.Export{
     .{ .name = "sceKernelIsNeoMode", .function = trace.wrap("sceKernelIsNeoMode", &isNeoMode), .expect_id = "WslcK1FQcGI" },
     .{ .name = "sceKernelHasTrinityMode", .function = trace.wrap("sceKernelHasTrinityMode", &hasTrinityMode), .expect_id = "yu17wG8L5FI" },
+    // AGC queries two process-specific modes when choosing register defaults.
+    // Both firmware probes return false before consulting process flags when
+    // the main SoC is outside 0x840fc0..0x840fdf, as it is in our base profile.
+    .{ .name = "libkernel:eSgYzXvTPQI", .function = trace.wrap("libkernel:eSgYzXvTPQI", &hasTrinityMode), .id_override = "eSgYzXvTPQI" },
+    .{ .name = "libkernel:ciYlptMdvhc", .function = trace.wrap("libkernel:ciYlptMdvhc", &hasTrinityMode), .id_override = "ciYlptMdvhc" },
     .{ .name = "sceKernelGetMainSocId", .function = trace.wrap("sceKernelGetMainSocId", &getMainSocId), .expect_id = "0vTn5IDMU9A" },
     .{ .name = "sceKernelGetCurrentCpu", .function = trace.wrap("sceKernelGetCurrentCpu", &getCurrentCpu), .expect_id = "g0VTBxfJyu0" },
     .{ .name = "sceKernelGetOperationMode", .function = trace.wrap("sceKernelGetOperationMode", &getOperationMode), .expect_id = "NH6xARDOVv8" },
@@ -356,21 +361,17 @@ test "machine-info exports register under published identifiers" {
     try testing.expect(db.findByName("sceKernelReadTsc", .function) != null);
 }
 
-test "AGC memory mode import resolves by its exact libkernel key and guest ABI" {
+test "AGC register defaults use the base hardware and process modes" {
     var db = symbols.Database{};
     defer db.deinit(testing.allocator);
     try register(&db, testing.allocator);
 
-    var key = symbols.Key{
-        .id = "yu17wG8L5FI".*,
-        .library = library,
-        .module = module,
-        .type = .function,
-    };
-    const resolved = db.find(key) orelse return error.MissingAgcMemoryMode;
-    const query: *const fn () callconv(abi.guest) i32 = @ptrFromInt(resolved.address);
-    try testing.expectEqual(@as(i32, 0), query());
-    try testing.expectEqual(@as(i32, 0), query());
-    key.library.name = "libSceAgcDriver";
-    try testing.expect(db.find(key) == null);
+    for ([_][11]u8{ "yu17wG8L5FI".*, "eSgYzXvTPQI".*, "ciYlptMdvhc".* }) |id| {
+        var key = symbols.Key{ .id = id, .library = library, .module = module, .type = .function };
+        const resolved = db.find(key) orelse return error.MissingAgcMemoryMode;
+        const query: *const fn () callconv(abi.guest) i32 = @ptrFromInt(resolved.address);
+        try testing.expectEqual(@as(i32, 0), query());
+        key.library.name = "libSceAgcDriver";
+        try testing.expect(db.find(key) == null);
+    }
 }
