@@ -5645,6 +5645,19 @@ const Builder = struct {
         try self.destination(inst.dst, .{ .id = result, .value_type = .float32 });
     }
 
+    fn multiplyLegacyFloat(self: *Builder, inst: instruction.Instruction) Error!void {
+        const a = try self.source(inst.src0, .float32);
+        const b = try self.source(inst.src1, .float32);
+        const zero = try self.constant(.float32, 0);
+        // DX9 multiplication returns +0 for either signed zero, even against infinity or NaN.
+        const a_zero = try self.floatCompareValue(180, a, zero); // OpFOrdEqual
+        const b_zero = try self.floatCompareValue(180, b, zero);
+        const any_zero = self.id();
+        try self.emit(&self.body, 166, &.{ self.bool_type, any_zero, a_zero, b_zero }); // OpLogicalOr
+        const result = try self.selectFloatValue(any_zero, zero, try self.floatMultiplyValue(a, b));
+        try self.destination(inst.dst, .{ .id = result, .value_type = .float32 });
+    }
+
     fn madFloat(self: *Builder, inst: instruction.Instruction) Error!void {
         // dst = src0 * src1 + src2
         const a = try self.source(inst.src0, .float32);
@@ -11973,6 +11986,7 @@ const Builder = struct {
             .v_sub_f32 => try self.binary(inst, 131, .float32, false), // OpFSub
             .v_subrev_f32 => try self.binary(inst, 131, .float32, true),
             .v_mul_f32 => try self.binary(inst, 133, .float32, false), // OpFMul
+            .v_mul_legacy_f32 => try self.multiplyLegacyFloat(inst),
             .v_mul_f64 => try self.multiplyFloat64(inst),
             .v_mul_i32_i24 => try self.multiply24(inst, true),
             .v_mul_u32_u24 => try self.multiply24(inst, false),

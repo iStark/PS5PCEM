@@ -80,6 +80,7 @@ fn vop2Opcode(id: u32) isa.Opcode {
         0x03 => .v_add_f32,
         0x04 => .v_sub_f32,
         0x05 => .v_subrev_f32,
+        0x07 => .v_mul_legacy_f32,
         0x08 => .v_mul_f32,
         0x09 => .v_mul_i32_i24,
         0x0b => .v_mul_u32_u24,

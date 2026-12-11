@@ -37,6 +37,7 @@ pub const Operation = enum {
     float_add,
     float_subtract,
     float_multiply,
+    float_multiply_legacy,
     bit_and,
     bit_or,
     bit_xor,
@@ -244,6 +245,7 @@ fn classify(inst: instruction.Instruction) struct { Operation, ValueType } {
         .v_add_f32 => .{ .float_add, .float32 },
         .v_sub_f32, .v_subrev_f32 => .{ .float_subtract, .float32 },
         .v_mul_f32 => .{ .float_multiply, .float32 },
+        .v_mul_legacy_f32 => .{ .float_multiply_legacy, .float32 },
         .s_and_b32, .v_and_b32 => .{ .bit_and, .bits32 },
         .s_or_b32, .v_or_b32 => .{ .bit_or, .bits32 },
         .s_xor_b32, .v_xor_b32 => .{ .bit_xor, .bits32 },
@@ -683,6 +685,12 @@ fn foldNode(node: Node, inputs: []const u32) ?u32 {
         .float_add => if (inputs.len >= 2) @bitCast(@as(f32, @bitCast(inputs[0])) + @as(f32, @bitCast(inputs[1]))) else null,
         .float_subtract => if (inputs.len >= 2) @bitCast(@as(f32, @bitCast(inputs[0])) - @as(f32, @bitCast(inputs[1]))) else null,
         .float_multiply => if (inputs.len >= 2) @bitCast(@as(f32, @bitCast(inputs[0])) * @as(f32, @bitCast(inputs[1]))) else null,
+        .float_multiply_legacy => blk: {
+            if (inputs.len < 2 or operandHasModifiers(node.dst)) break :blk null;
+            const a: f32 = @bitCast(inputs[0]);
+            const b: f32 = @bitCast(inputs[1]);
+            break :blk if (a == 0 or b == 0) 0 else @as(u32, @bitCast(a * b));
+        },
         else => null,
     };
 }
@@ -822,6 +830,7 @@ fn dceEligible(node: Node) bool {
         .float_add,
         .float_subtract,
         .float_multiply,
+        .float_multiply_legacy,
         .bit_and,
         .bit_or,
         .bit_xor,
@@ -1117,6 +1126,22 @@ test "IR optimization elides only non-leader no-ops for emission" {
     defer emission.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(usize, 2), emission.instructions.items.len);
     try std.testing.expectEqual(isa.Opcode.s_endpgm, emission.instructions.items[1].opcode);
+}
+
+test "SSA folds legacy multiply by infinity with a signed zero operand" {
+    const allocator = std.testing.allocator;
+    const code = [_]u32{
+        0x7e24_02ff, 0x8000_0000, // v_mov_b32 v18, -0.0
+        0x0e24_24ff, 0x7f80_0000, // v_mul_legacy_f32 v18, +infinity, v18
+        0xbf81_0000,
+    };
+    var program = try @import("decoder.zig").decodeProgram(allocator, &code);
+    defer program.deinit(allocator);
+    var module = try lower(allocator, &program);
+    defer module.deinit(allocator);
+    try std.testing.expectEqual(Operation.float_multiply_legacy, module.nodes.items[1].operation);
+    const result = module.ssa_instructions.items[1].outputs[0];
+    try std.testing.expectEqual(@as(?u32, 0), module.values.items[result].constant_bits);
 }
 
 test "SSA propagates constants and removes a dead vector definition" {

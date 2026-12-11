@@ -1167,6 +1167,48 @@ fn runFloatRoundingProbe(allocator: std.mem.Allocator) !void {
         };
     }
     std.debug.print("float rounding passed: MAD, MAC, MUL+ADD and FMA, 64 lanes and changed inputs\n", .{});
+
+    // Exercise both register operands and the literal +infinity encoding.
+    const load_pair = mubuf(0x0d, 0, 17, 0, 0);
+    const store_pair = mubuf(0x1d, 0, 17, 0, 4);
+    const legacy = [_]u32{
+        load_pair[0],           load_pair[1],
+        vop2(0x07, 17, 17, 18),
+        0x0e24_24ff,   0x7f80_0000, // v_mul_legacy_f32 v18, +infinity, v18
+        store_pair[0], store_pair[1],
+        0xbf81_0000,
+    };
+    const inf = std.math.inf(f32);
+    const nan = std.math.nan(f32);
+    const Case = struct { a: f32, b: f32, product: f32, inf_times_b: f32 };
+    const products = [_]Case{
+        .{ .a = -0.0, .b = inf, .product = 0, .inf_times_b = inf },
+        .{ .a = inf, .b = -0.0, .product = 0, .inf_times_b = 0 },
+        .{ .a = nan, .b = 0, .product = 0, .inf_times_b = 0 },
+        .{ .a = 0, .b = nan, .product = 0, .inf_times_b = nan },
+        .{ .a = 2, .b = nan, .product = nan, .inf_times_b = nan },
+        .{ .a = 2, .b = -3, .product = -6, .inf_times_b = -inf },
+    };
+    for (legacy, 0..) |word, i| guest.word(0x2000 + i * 4, word);
+    try state.writeRegister(.shader, 0x20c, 0x20);
+    for (0..lanes) |lane| {
+        const case = products[lane % products.len];
+        guest.word(0x5000 + lane * 16, @bitCast(case.a));
+        guest.word(0x5004 + lane * 16, @bitCast(case.b));
+    }
+    _ = try renderer.dispatchRdna2State(&state, .{ lanes, 1, 1 }, .{ 1, 1, 1 });
+    var output: [lanes * 16]u8 = undefined;
+    try renderer.readbackGuestStorageBuffer(0x6000, &output);
+    for (0..lanes) |lane| {
+        const case = products[lane % products.len];
+        for ([_]f32{ case.product, case.inf_times_b }, 0..) |expected, i| {
+            const bits = std.mem.readInt(u32, output[lane * 16 + i * 4 ..][0..4], .little);
+            if (std.math.isNan(expected)) {
+                try std.testing.expect(std.math.isNan(@as(f32, @bitCast(bits))));
+            } else try std.testing.expectEqual(@as(u32, @bitCast(expected)), bits);
+        }
+    }
+    std.debug.print("legacy multiply passed for finite values, signed zero, infinity and NaN\n", .{});
 }
 
 fn runTrigonometricProbe(allocator: std.mem.Allocator) !void {

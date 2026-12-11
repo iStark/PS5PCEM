@@ -213,6 +213,7 @@ pub fn analyze(instructions: []const rdna2.Instruction, system: resources.Comput
                 .v_add_f32,
                 .v_sub_f32,
                 .v_mul_f32,
+                .v_mul_legacy_f32,
                 .v_mac_f32,
                 .v_mad_f32,
                 .v_madmk_f32,
