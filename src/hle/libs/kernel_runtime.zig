@@ -67,6 +67,10 @@ var stack_check_guard: u64 align(16) = 0xc0de_c0de_cafe_ba00;
 const process_argument_zero = "eboot.bin";
 var process_arguments = [_]?[*:0]const u8{ process_argument_zero, null };
 var program_name: ?[*:0]const u8 = process_argument_zero;
+var empty_environment = [_]?[*:0]u8{null};
+var guest_environ: [*]?[*:0]u8 = &empty_environment;
+const SignalSet = [4]u32;
+var interrupted_signals: SignalSet = @splat(0);
 threadlocal var fallback_errno: i32 = 0;
 threadlocal var rtld_atexit_count: u32 = 0;
 
@@ -543,6 +547,10 @@ pub fn attachIo(io: ?std.Io) void {
         excluded_host_nanoseconds.store(0, .release);
         active_host_exclusion_start.store(0, .release);
         application_heap_api.store(0, .release);
+        @import("kernel_libc.zig").reset();
+        empty_environment[0] = null;
+        guest_environ = &empty_environment;
+        interrupted_signals = @splat(0);
         resetSyncAddresses();
         resetKernelObjects();
         guest_stop_requested.store(false, .release);
@@ -713,8 +721,9 @@ fn aprGetFileSize(identifier: u32, out: ?*u64) callconv(abi.guest) i32 {
     return 0;
 }
 
-fn readGuestCString(address: u64, buffer: []u8) ?[]const u8 {
+pub fn readGuestCString(address: u64, buffer: []u8) ?[]const u8 {
     if (address == 0) return null;
+    if (buffer.len > std.math.maxInt(u64) - address) return null;
     var length: usize = 0;
     while (length < buffer.len) : (length += 1) {
         if (!memory_api.isGuestRangeAccessible(address + length, 1)) return null;
@@ -2247,6 +2256,57 @@ fn clockGetres(_: i32, output: ?*Timespec) callconv(abi.guest) i32 {
     return errno.ok;
 }
 
+fn kernelClockGetres(clock_id: i32, output: ?*Timespec) callconv(abi.guest) i32 {
+    const value = output orelse return KernelError.efault.raw();
+    if (!memory_api.isGuestRangeAccessible(@intFromPtr(value), @sizeOf(Timespec))) return KernelError.efault.raw();
+    return clockGetres(clock_id, value);
+}
+
+fn getPageSize() callconv(abi.guest) i32 {
+    return memory_api.page_size;
+}
+
+fn signalError(code: i32) i32 {
+    setPosixErrno(code);
+    return -1;
+}
+
+fn signalSet(pointer: ?*SignalSet) ?*SignalSet {
+    const set = pointer orelse return null;
+    if (set != &interrupted_signals and !memory_api.isGuestRangeAccessible(@intFromPtr(set), @sizeOf(SignalSet))) return null;
+    return set;
+}
+
+fn fillSignals(comptime value: u32) *const fn (?*SignalSet) callconv(abi.guest) i32 {
+    return &struct {
+        fn call(pointer: ?*SignalSet) callconv(abi.guest) i32 {
+            const set = signalSet(pointer) orelse return signalError(errno.Posix.efault);
+            set.* = @splat(value);
+            return 0;
+        }
+    }.call;
+}
+
+const SignalOperation = enum { add, remove, contains };
+
+fn signalOperation(comptime op: SignalOperation) *const fn (?*SignalSet, i32) callconv(abi.guest) i32 {
+    return &struct {
+        fn call(pointer: ?*SignalSet, signal: i32) callconv(abi.guest) i32 {
+            if (signal < 1 or signal > @bitSizeOf(SignalSet)) return signalError(errno.Posix.einval);
+            const set = signalSet(pointer) orelse return signalError(errno.Posix.efault);
+            const index: u32 = @intCast(signal - 1);
+            const word = &set[index / 32];
+            const bit = @as(u32, 1) << @as(u5, @truncate(index));
+            switch (op) {
+                .add => word.* |= bit,
+                .remove => word.* &= ~bit,
+                .contains => return @intFromBool(word.* & bit != 0),
+            }
+            return 0;
+        }
+    }.call;
+}
+
 fn kernelClockGettime(clock_id: i32, output: ?*Timespec) callconv(abi.guest) i32 {
     return writeTimespec(clock_id, output, true);
 }
@@ -2480,6 +2540,13 @@ pub const exports = [_]symbols.Export{
     .{ .name = "sceKernelConvertUtcToLocaltime", .function = trace.wrap("sceKernelConvertUtcToLocaltime", &convertUtcToLocaltime), .expect_id = "-o5uEDpN+oY" },
     .{ .name = "clock_gettime", .function = trace.wrap("clock_gettime", &clockGettime), .expect_id = "lLMT9vJAck0" },
     .{ .name = "clock_getres", .function = trace.wrap("clock_getres", &clockGetres), .expect_id = "smIj7eqzZE8" },
+    .{ .name = "sceKernelClockGetres", .function = trace.wrap("sceKernelClockGetres", &kernelClockGetres) },
+    .{ .name = "getpagesize", .function = trace.wrap("getpagesize", &getPageSize) },
+    .{ .name = "sigemptyset", .function = trace.wrap("sigemptyset", fillSignals(0)) },
+    .{ .name = "sigfillset", .function = trace.wrap("sigfillset", fillSignals(0xffffffff)) },
+    .{ .name = "sigaddset", .function = trace.wrap("sigaddset", signalOperation(.add)) },
+    .{ .name = "sigdelset", .function = trace.wrap("sigdelset", signalOperation(.remove)) },
+    .{ .name = "sigismember", .function = trace.wrap("sigismember", signalOperation(.contains)) },
     .{ .name = "sceKernelClockGettime", .function = trace.wrap("sceKernelClockGettime", &kernelClockGettime), .expect_id = "QBi7HCK03hw" },
     .{ .name = "sceKernelClose", .function = trace.wrap("sceKernelClose", &kernelUnsupported), .expect_id = "UK2Tl2DWUns" },
     .{ .name = "sceKernelOpen", .function = trace.wrap("sceKernelOpen", &kernelUnsupported), .expect_id = "1G3lF1Gg1k8" },
@@ -2579,10 +2646,7 @@ pub const posix_exports = [_]symbols.Export{
     .{ .name = "getpeername", .function = trace.wrap("getpeername", &posixSocketName), .expect_id = "TXFFFiNldU8" },
     .{ .name = "getsockopt", .function = trace.wrap("getsockopt", &posixSocketGetOption), .expect_id = "6O8EwYOgH9Y" },
 
-    // Descriptor flags. Refused rather than answered, because the flag a title
-    // most often sets here is non-blocking, and claiming that took effect on a
-    // descriptor that ignores it invites the title to spin.
-    .{ .name = "fcntl", .function = trace.wrap("fcntl", &posixUnsupported), .expect_id = "8nY19bKoiZk" },
+    .{ .name = "fcntl", .function = trace.wrap("fcntl", &@import("kernel_files.zig").posixFcntl), .expect_id = "8nY19bKoiZk" },
 };
 
 const open_ps_id_exports = [_]symbols.Export{
@@ -2595,6 +2659,8 @@ pub const posix_library = symbols.Library{ .name = "libScePosix", .version = 1 }
 pub const module = symbols.Module{ .name = "libkernel", .version_major = 1, .version_minor = 1 };
 
 pub fn register(db: *symbols.Database, gpa: std.mem.Allocator) symbols.Error!void {
+    try db.addObject(gpa, library, module, "environ", @intFromPtr(&guest_environ), "+2thxYZ4syk");
+    try db.addObject(gpa, library, module, "_sigintr", @intFromPtr(&interrupted_signals), "nQVWJEGHObc");
     try db.addObject(
         gpa,
         library,
@@ -2620,6 +2686,16 @@ pub fn register(db: *symbols.Database, gpa: std.mem.Allocator) symbols.Error!voi
         module,
         &open_ps_id_exports,
     );
+}
+
+test "guest signal sets address all four words and reject out-of-range signals" {
+    var set: SignalSet = @splat(0);
+    try std.testing.expectEqual(@as(i32, 0), signalOperation(.add)(&set, 128));
+    try std.testing.expectEqual(@as(u32, 0x80000000), set[3]);
+    try std.testing.expectEqual(@as(i32, 1), signalOperation(.contains)(&set, 128));
+    try std.testing.expectEqual(@as(i32, 0), signalOperation(.remove)(&set, 128));
+    try std.testing.expectEqual(@as(i32, -1), signalOperation(.add)(&set, 129));
+    try std.testing.expectEqual(@as(i32, -1), fillSignals(0)(null));
 }
 
 test "calendar conversion clears the complete PS5 timezone result" {

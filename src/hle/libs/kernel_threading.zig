@@ -1902,6 +1902,7 @@ pub const exports = [_]symbols.Export{
     .{ .name = "pthread_setschedparam", .function = trace.wrap("pthread_setschedparam", &pthread_setschedparam), .expect_id = "Xs9hdiD7sAA" },
     .{ .name = "scePthreadGetaffinity", .function = trace.wrap("scePthreadGetaffinity", &scePthreadGetaffinity), .expect_id = "rcrVFJsQWRY" },
     .{ .name = "scePthreadGetthreadid", .function = trace.wrap("scePthreadGetthreadid", &scePthreadGetthreadid), .expect_id = "EI-5-jlq2dE" },
+    .{ .name = "pthread_getthreadid_np", .function = trace.wrap("pthread_getthreadid_np", &scePthreadGetthreadid) },
     .{ .name = "scePthreadRename", .function = trace.wrap("scePthreadRename", &scePthreadRename), .expect_id = "GBUY7ywdULE" },
     .{ .name = "pthread_rename_np", .function = trace.wrap("pthread_rename_np", &pthread_rename_np), .expect_id = "9vyP6Z7bqzc" },
     .{ .name = "pthread_attr_setsolosched_np", .function = trace.wrap("pthread_attr_setsolosched_np", &pthread_attr_setsolosched_np), .expect_id = "2+pVfgiEd7A" },

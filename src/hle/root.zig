@@ -47,6 +47,7 @@ pub const libs = struct {
     pub const kernel_sync = @import("libs/kernel_sync.zig");
     pub const kernel_threading = @import("libs/kernel_threading.zig");
     pub const libc_internal = @import("libs/libc_internal.zig");
+    pub const kernel_libc = @import("libs/kernel_libc.zig");
     pub const network = @import("libs/network.zig");
     pub const platform_services = @import("libs/platform_services.zig");
     pub const png_dec = @import("libs/png_dec.zig");
@@ -86,6 +87,7 @@ pub fn registerAll(db: *Database, gpa: @import("std").mem.Allocator) symbols.Err
     try libs.fiber.register(db, gpa);
     try libs.kernel_event_queue.register(db, gpa);
     try libs.kernel_files.register(db, gpa);
+    try libs.kernel_libc.register(db, gpa);
     try libs.kernel_info.register(db, gpa);
     try libs.kernel_ioctl.register(db, gpa);
     try libs.kernel_memory.register(db, gpa);
@@ -144,6 +146,7 @@ test {
     _ = libs.kernel_aio;
     _ = libs.kernel_mapper;
     _ = libs.kernel_files;
+    _ = libs.kernel_libc;
     _ = libs.kernel_memory;
     _ = libs.kernel_runtime;
     _ = libs.kernel_sync;

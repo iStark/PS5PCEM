@@ -465,6 +465,12 @@ fn httpAcceptOption(_: u64, _: u64, _: u64, _: u64, _: u64, _: u64) callconv(abi
     return errno.ok;
 }
 
+// The offline HTTP backend exposes templates, but never opens a connection.
+// Redirect, DNS and TLS options therefore only need a live template handle.
+fn httpTemplateOption(id: i32, _: u32) callconv(abi.guest) i32 {
+    return if (isHandle(id, .http_template)) errno.ok else http_error_invalid_id;
+}
+
 /// Reports that the requested field is not in the header.
 ///
 /// Unlike the option setters this one owes the caller two output values, a
@@ -628,6 +634,9 @@ const http_exports = [_]symbols.Export{
     .{ .name = "sceHttpSetRequestContentLength", .function = trace.wrap("sceHttpSetRequestContentLength", &httpAcceptOption), .expect_id = "PTiFIUxCpJc" },
     .{ .name = "sceHttpUnsetEpoll", .function = trace.wrap("sceHttpUnsetEpoll", &httpAcceptOption), .expect_id = "59tL1AQBb8U" },
     .{ .name = "sceHttpsSetSslCallback", .function = trace.wrap("sceHttpsSetSslCallback", &httpAcceptOption), .expect_id = "htyBOoWeS58" },
+    .{ .name = "sceHttpSetAutoRedirect", .function = trace.wrap("sceHttpSetAutoRedirect", &httpTemplateOption), .expect_id = "T-mGo9f3Pu4" },
+    .{ .name = "sceHttpSetResolveTimeOut", .function = trace.wrap("sceHttpSetResolveTimeOut", &httpTemplateOption), .expect_id = "Tc-hAYDKtQc" },
+    .{ .name = "sceHttpsEnableOption", .function = trace.wrap("sceHttpsEnableOption", &httpTemplateOption), .expect_id = "f42K37mm5RM" },
     .{ .name = "sceHttpsUnloadCert", .function = trace.wrap("sceHttpsUnloadCert", &httpAcceptOption), .expect_id = "zXqcE0fizz0" },
 };
 

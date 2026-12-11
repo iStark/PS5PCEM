@@ -130,6 +130,7 @@ pub const Runtime = struct {
         // Cancel and join them before detaching mappings and kernel objects.
         hle.apr.reset();
         hle.libs.kernel_mapper.reset();
+        hle.libs.libc_internal.resetHeap();
         hle.libs.kernel_memory.attachAddressSpace(null);
         hle.libs.kernel_memory.deinit();
         hle.libs.audio.reset();

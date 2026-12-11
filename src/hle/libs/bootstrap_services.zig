@@ -1157,7 +1157,7 @@ fn posixInetNtopFail(reason: i32) ?[*]u8 {
 
 /// Converts a binary IP address without opening a host socket. The guest uses
 /// this during runtime initialization even when all networking is offline.
-fn posixInetNtop(
+pub fn posixInetNtop(
     family: i32,
     source_optional: ?[*]const u8,
     destination_optional: ?[*]u8,
@@ -1195,7 +1195,7 @@ fn posixInetNtop(
     };
     const required = text.len + 1;
     if (destination_size < required) return posixInetNtopFail(errno.Posix.enospc);
-    if (!kernel_memory.isGuestRangeAccessible(@intFromPtr(destination), required)) {
+    if (!kernel_memory.isGuestRangeWritable(@intFromPtr(destination), required)) {
         return posixInetNtopFail(errno.Posix.efault);
     }
     @memcpy(destination[0..text.len], text);
@@ -1300,6 +1300,30 @@ const VideoOutOutputStatus = extern struct {
     flags: u64 = 0,
     reserved: [3]u64 = .{ 0, 0, 0 },
 };
+
+const VideoOutResolutionStatus = extern struct {
+    full_width: u32,
+    full_height: u32,
+    pane_width: u32,
+    pane_height: u32,
+    refresh_rate: u64 = video_out_refresh_59_94hz,
+    screen_size_inches: f32 = 0,
+    flags: u16 = 0,
+    reserved: [18]u8 = @splat(0),
+};
+
+fn videoOutGetResolutionStatus(handle: i32, status: ?*VideoOutResolutionStatus) callconv(abi.guest) i32 {
+    if (!validVideoHandle(handle)) return video_out_error_invalid_handle;
+    const output = status orelse return video_out_error_invalid_address;
+    const dimensions = video_out.outputDimensions();
+    output.* = .{
+        .full_width = dimensions.width,
+        .full_height = dimensions.height,
+        .pane_width = dimensions.width,
+        .pane_height = dimensions.height,
+    };
+    return errno.ok;
+}
 
 fn validVideoHandle(handle: i32) bool {
     return video_out.validHandle(handle);
@@ -1610,6 +1634,17 @@ test "1080p output is SDR 59.94 Hz and does not advertise 120 Hz or unknown mode
     defer video_out.reset();
     try std.testing.expect(video_out.open(0));
 
+    var dimensions: VideoOutResolutionStatus = undefined;
+    try std.testing.expectEqual(@as(usize, 48), @sizeOf(VideoOutResolutionStatus));
+    try std.testing.expectEqual(video_out_error_invalid_address, videoOutGetResolutionStatus(video_out.primary_handle, null));
+    try std.testing.expectEqual(video_out_error_invalid_handle, videoOutGetResolutionStatus(0, &dimensions));
+    video_out.configureOutputResolution(2560, 1440);
+    try std.testing.expectEqual(errno.ok, videoOutGetResolutionStatus(video_out.primary_handle, &dimensions));
+    try std.testing.expectEqual(@as(u32, 2560), dimensions.full_width);
+    try std.testing.expectEqual(@as(u32, 1440), dimensions.pane_height);
+    try std.testing.expectEqual(video_out_refresh_59_94hz, dimensions.refresh_rate);
+    video_out.configureOutputResolution(1920, 1080);
+
     var status: VideoOutOutputStatus = undefined;
     try std.testing.expectEqual(errno.ok, videoOutGetOutputStatus(video_out.primary_handle, &status));
     try std.testing.expectEqual(@as(u32, 1), status.resolution);
@@ -1806,6 +1841,7 @@ const video_out_exports = [_]symbols.Export{
     .{ .name = "sceVideoOutGetEventId", .function = trace.wrap("sceVideoOutGetEventId", &videoOutGetEventId), .expect_id = "U2JJtSqNKZI" },
     .{ .name = "sceVideoOutGetEventData", .function = trace.wrap("sceVideoOutGetEventData", &videoOutGetEventData), .expect_id = "rWUTcKdkUzQ" },
     .{ .name = "sceVideoOutGetOutputStatus", .function = trace.wrap("sceVideoOutGetOutputStatus", &videoOutGetOutputStatus), .expect_id = "utPrVdxio-8" },
+    .{ .name = "sceVideoOutGetResolutionStatus", .function = trace.wrap("sceVideoOutGetResolutionStatus", &videoOutGetResolutionStatus), .expect_id = "6kPnj51T62Y" },
     .{ .name = "sceVideoOutIsOutputSupported", .function = trace.wrap("sceVideoOutIsOutputSupported", &videoOutIsOutputSupported), .expect_id = "Nv8c-Kb+DUM" },
     .{ .name = "sceVideoOutConfigureOutput", .function = trace.wrap("sceVideoOutConfigureOutput", &videoOutConfigureOutput), .expect_id = "w0hLuNarQxY" },
     .{ .name = "sceVideoOutSetWindowModeMargins", .function = trace.wrap("sceVideoOutSetWindowModeMargins", &videoHandleOption), .expect_id = "MTxxrOCeSig" },

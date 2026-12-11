@@ -121,18 +121,24 @@ const cpu_flip_interval_us: u64 = 8_333;
 // The currently modeled VideoOut ABI distinguishes HD (1) and UHD (2).
 // Keep this independent of registered buffers: games may render internally at
 // a higher resolution than the selected output. Do not invent 1440p/8K ABI IDs.
-var output_resolution_class: u32 = 1;
+const OutputDimensions = struct { width: u32, height: u32 };
+var output_dimensions: OutputDimensions = .{ .width = 1920, .height = 1080 };
 
 pub fn configureOutputResolution(width: u32, height: u32) void {
     lock.lock();
     defer lock.unlock();
-    output_resolution_class = if (width >= 3840 or height >= 2160) 2 else 1;
+    output_dimensions = .{ .width = width, .height = height };
 }
 
 pub fn outputResolutionClass() u32 {
+    const dimensions = outputDimensions();
+    return if (dimensions.width >= 3840 or dimensions.height >= 2160) 2 else 1;
+}
+
+pub fn outputDimensions() OutputDimensions {
     lock.lock();
     defer lock.unlock();
-    return output_resolution_class;
+    return output_dimensions;
 }
 
 pub fn reset() void {
@@ -150,7 +156,7 @@ pub fn reset() void {
     has_last_flip_argument = false;
     next_flip_time_us = 0;
     frame_limit_hz = 0;
-    output_resolution_class = 1;
+    output_dimensions = .{ .width = 1920, .height = 1080 };
 }
 
 /// Sets the launcher's frame cap; zero removes it.

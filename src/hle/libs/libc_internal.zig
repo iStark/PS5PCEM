@@ -9,6 +9,9 @@ const trace = @import("../trace.zig");
 const errno = @import("../errno.zig");
 const symbols = @import("../symbols.zig");
 const threading = @import("kernel_threading.zig");
+const heap = @import("libc_heap.zig");
+
+pub const resetHeap = heap.reset;
 
 const HeapTraceInfo = extern struct {
     size: u64,
@@ -125,9 +128,13 @@ var need_marker: u8 = 0;
 
 pub fn register(db: *symbols.Database, gpa: std.mem.Allocator) symbols.Error!void {
     try db.addLibrary(gpa, library, module, &exports);
+    try db.addLibrary(gpa, library, module, &heap.ext_exports);
+    const standard_library = symbols.Library{ .name = "libSceLibcInternal", .version = 1 };
+    try db.addLibrary(gpa, standard_library, module, &heap.exports);
+    try @import("libc_standard.zig").register(db, gpa, standard_library, module);
     try db.addObject(
         gpa,
-        .{ .name = "libSceLibcInternal", .version = 1 },
+        standard_library,
         module,
         "Need_sceLibcInternal",
         @intFromPtr(&need_marker),

@@ -417,7 +417,8 @@ pub fn mountRelative(path: []const u8, storage: *[maximum_path]u8) ?[]const u8 {
 }
 
 const OpenFile = struct {
-    descriptor: i32 = -1,
+    status_flags: i32 = O.rdonly,
+    references: usize = 1,
     /// Null for a device node, which has no host file behind it.
     file: ?std.Io.File = null,
     /// Directory descriptors retain their iterator between getdents calls.
@@ -463,22 +464,8 @@ const OpenFile = struct {
     }
 };
 
-/// Serializes descriptor bookkeeping.
-///
-/// `std.atomic.Mutex` offers only `tryLock` and `std.Io.Mutex` needs an `Io`
-/// this layer does not hold at rest. Spinning is acceptable: the critical
-/// sections are a table lookup, and file operations themselves run outside it.
-const Lock = struct {
-    inner: std.atomic.Mutex = .unlocked,
-
-    fn lock(self: *Lock) void {
-        while (!self.inner.tryLock()) std.atomic.spinLoopHint();
-    }
-
-    fn unlock(self: *Lock) void {
-        self.inner.unlock();
-    }
-};
+// A contending descriptor operation can wait for disk I/O.
+const Lock = guest_memory.HostMutex;
 
 var active_io: ?std.Io = null;
 var root: ?std.Io.Dir = null;
@@ -499,6 +486,10 @@ var open_files: [maximum_open_files]?OpenFile = @splat(null);
 // Unity's PS5 read-ahead cache keys buffered bytes by the guest descriptor,
 // including across opens on different threads. Recycling a table slot must
 // not give a different file the same cache identity during this process.
+const Descriptor = struct { number: i32, file: usize, close_on_exec: bool = false };
+var descriptors = [_]?Descriptor{null} ** maximum_open_files;
+var cwd_buffer: [maximum_path]u8 = undefined;
+var cwd_length: usize = 0;
 var next_descriptor: u32 = first_descriptor;
 var table_lock: Lock = .{};
 var virtual_socket_signal: std.atomic.Value(u8) = .init(0);
@@ -617,9 +608,14 @@ pub fn attachArchive(io: std.Io, reader: *zarchive.Reader) void {
 /// Drops descriptors bound to an archive dump. Node indexes name entries in
 /// one reader; a mount switch must not let them address another.
 fn clearArchiveDescriptorsLocked() void {
-    for (&open_files) |*slot| {
+    for (&open_files, 0..) |*slot, index| {
         if (slot.*) |entry| {
-            if (entry.archive_node != null or entry.archive_dir != null) slot.* = null;
+            if (entry.archive_node != null or entry.archive_dir != null) {
+                for (&descriptors) |*handle| {
+                    if (handle.* != null and handle.*.?.file == index) handle.* = null;
+                }
+                slot.* = null;
+            }
         }
     }
 }
@@ -991,6 +987,8 @@ pub fn detach() void {
     }
     active_io = null;
     next_descriptor = first_descriptor;
+    descriptors = @splat(null);
+    cwd_length = 0;
     root = null;
     title_archive = null;
     boot_override_length = 0;
@@ -1039,35 +1037,153 @@ pub fn openCount() usize {
     table_lock.lock();
     defer table_lock.unlock();
     var total: usize = 0;
-    for (open_files) |slot| {
-        if (slot != null) total += 1;
+    for (descriptors) |fd| {
+        if (fd != null) total += 1;
     }
     return total;
 }
 
-fn slotOf(descriptor: i32) ?*?OpenFile {
-    if (descriptor < first_descriptor) return null;
-    for (&open_files) |*slot| {
-        if (slot.*) |*entry| {
-            if (entry.descriptor == descriptor) return slot;
+fn descriptorSlot(number: i32) ?*?Descriptor {
+    if (number < first_descriptor) return null;
+    for (&descriptors) |*slot| {
+        if (slot.*) |fd| {
+            if (fd.number == number) return slot;
         }
     }
     return null;
 }
 
-/// Reuses bounded host storage while retaining a distinct guest file identity.
-/// All descriptor kinds share this namespace; exhaustion never wraps an ID.
-fn insertFileLocked(value: OpenFile) Error!i32 {
-    if (next_descriptor > std.math.maxInt(i32)) return Error.TooManyOpenFiles;
-    for (&open_files) |*slot| {
-        if (slot.* != null) continue;
-        var entry = value;
-        entry.descriptor = @intCast(next_descriptor);
-        next_descriptor += 1;
-        slot.* = entry;
-        return entry.descriptor;
+fn unusedSlot() Error!*?Descriptor {
+    for (&descriptors) |*slot| {
+        if (slot.* == null) return slot;
     }
     return Error.TooManyOpenFiles;
+}
+
+fn slotOf(number: i32) ?*?OpenFile {
+    const fd = descriptorSlot(number) orelse return null;
+    return &open_files[fd.*.?.file];
+}
+
+fn insertFileLocked(value: OpenFile) Error!i32 {
+    const handle = try unusedSlot();
+    while (next_descriptor <= std.math.maxInt(i32)) : (next_descriptor += 1) {
+        if (descriptorSlot(@intCast(next_descriptor)) == null) break;
+    }
+    if (next_descriptor > std.math.maxInt(i32)) return Error.TooManyOpenFiles;
+    for (&open_files, 0..) |*slot, index| {
+        if (slot.* != null) continue;
+        const id: i32 = @intCast(next_descriptor);
+        next_descriptor += 1;
+        handle.* = .{ .number = id, .file = index };
+        slot.* = value;
+        return id;
+    }
+    return Error.TooManyOpenFiles;
+}
+
+/// Both kinds of duplicate refer to the same open-file description, including
+/// the read offset and directory iterator. FD_CLOEXEC belongs to each handle.
+pub fn duplicate(fd: i32, requested: i32, exact: bool) Error!i32 {
+    table_lock.lock();
+    defer table_lock.unlock();
+    const from = (descriptorSlot(fd) orelse return Error.BadDescriptor).*.?;
+    if (requested < 0) return if (exact) Error.BadDescriptor else Error.InvalidArgument;
+    if (exact and fd == requested) return fd;
+    if (exact and requested < first_descriptor) return Error.NotSupported;
+    var number: i32 = @max(requested, first_descriptor);
+    if (exact) {
+        if (descriptorSlot(number)) |old| try closeLocked(old);
+    } else {
+        while (descriptorSlot(number) != null) {
+            number = std.math.add(i32, number, 1) catch return Error.TooManyOpenFiles;
+        }
+    }
+    const slot = try unusedSlot();
+    open_files[from.file].?.references += 1;
+    slot.* = .{ .number = number, .file = from.file };
+    return number;
+}
+
+pub fn descriptorFlags(fd: i32, new_value: ?i32) Error!i32 {
+    table_lock.lock();
+    defer table_lock.unlock();
+    const slot = descriptorSlot(fd) orelse return Error.BadDescriptor;
+    if (new_value) |value| {
+        if (value & ~@as(i32, 1) != 0) return Error.InvalidArgument;
+        slot.*.?.close_on_exec = value != 0;
+        return 0;
+    }
+    return @intFromBool(slot.*.?.close_on_exec);
+}
+
+pub fn fileFlags(fd: i32, new_value: ?i32) Error!i32 {
+    table_lock.lock();
+    defer table_lock.unlock();
+    const slot = slotOf(fd) orelse return Error.BadDescriptor;
+    if (new_value) |value| {
+        if (value & ~@as(i32, O.accmode | O.append) != 0) return Error.NotSupported;
+        slot.*.?.status_flags = (slot.*.?.status_flags & ~O.append) | (value & O.append);
+        return 0;
+    }
+    return slot.*.?.status_flags;
+}
+
+pub const at_fdcwd: i32 = -100;
+
+fn mountName(mount: Mount) []const u8 {
+    return switch (mount) {
+        .title => "/app0",
+        .temporary => "/temp0",
+        .savedata => "/savedata0",
+        .download => "/download0",
+    };
+}
+
+fn resolveAt(fd: i32, raw: []const u8, storage: *[maximum_path]u8) Error![]const u8 {
+    if (raw.len == 0) return Error.NotFound;
+    if (raw[0] == '/') return raw;
+    table_lock.lock();
+    defer table_lock.unlock();
+    const base = if (fd == at_fdcwd) blk: {
+        if (cwd_length == 0) return raw;
+        break :blk cwd_buffer[0..cwd_length];
+    } else blk: {
+        const slot = slotOf(fd) orelse return Error.BadDescriptor;
+        const entry = &slot.*.?;
+        if (entry.directory == null and entry.archive_dir == null and !entry.diagnostic_directory) return Error.NotDirectory;
+        break :blk entry.path();
+    };
+    const prefix: []const u8 = if (base[0] == '/') "" else "/app0/";
+    return std.fmt.bufPrint(storage, "{s}{s}/{s}", .{ prefix, base, raw }) catch Error.InvalidArgument;
+}
+
+pub fn currentDirectory(storage: *[maximum_path]u8) []const u8 {
+    table_lock.lock();
+    defer table_lock.unlock();
+    const path: []const u8 = if (cwd_length == 0) "/app0" else cwd_buffer[0..cwd_length];
+    @memcpy(storage[0..path.len], path);
+    return storage[0..path.len];
+}
+
+pub fn changeDirectory(raw: []const u8) Error!void {
+    var storage: [maximum_path]u8 = undefined;
+    const path = try resolveAt(at_fdcwd, raw, &storage);
+    var info: Stat = undefined;
+    try statResolved(path, &info, true);
+    if (info.mode & 0o170000 != mode_ifdir) return Error.NotDirectory;
+    var buffer: [maximum_path]u8 = undefined;
+    var canonical: [maximum_path]u8 = undefined;
+    const absolute = if (isDevlogDirectory(path)) path else blk: {
+        const relative = normalizedMountRelative(path, &buffer) orelse return Error.NotFound;
+        const mount = mountName(mountOf(path));
+        if (std.mem.eql(u8, relative, ".")) break :blk mount;
+        break :blk std.fmt.bufPrint(&canonical, "{s}/{s}", .{ mount, relative }) catch return Error.InvalidArgument;
+    };
+    table_lock.lock();
+    defer table_lock.unlock();
+    @memcpy(cwd_buffer[0..absolute.len], absolute);
+    cwd_length = absolute.len;
 }
 
 /// Opens a file the title named.
@@ -1075,6 +1191,12 @@ fn insertFileLocked(value: OpenFile) Error!i32 {
 /// Anything that would modify the filesystem is refused rather than ignored, so
 /// a title cannot proceed believing its data was stored.
 pub fn open(path: []const u8, flags: i32) Error!i32 {
+    return openAt(at_fdcwd, path, flags);
+}
+
+pub fn openAt(fd: i32, raw: []const u8, flags: i32) Error!i32 {
+    var storage: [maximum_path]u8 = undefined;
+    const path = try resolveAt(fd, raw, &storage);
     if (isDevlogDirectory(path)) {
         if (flags & O.directory == 0) return Error.IsDirectory;
         return openDevlogDirectory(path);
@@ -1263,6 +1385,7 @@ fn openDevlog(path: []const u8, flags: i32) Error!i32 {
     var entry = OpenFile{
         .file = file,
         .diagnostic_log = true,
+        .status_flags = flags & (O.accmode | O.append),
         .offset = if (flags & O.append != 0) size else 0,
         .size = size,
     };
@@ -1314,10 +1437,192 @@ fn openWritableFile(
     var entry = OpenFile{ .file = file, .size = size, .writable = writing };
     // Appending starts at the end; a title reopening its save to add to it
     // must not overwrite what it wrote last time.
+    entry.status_flags = flags & (O.accmode | O.append);
     if (flags & O.append != 0) entry.offset = size;
     entry.path_length = @min(path.len, maximum_path);
     @memcpy(entry.path_buffer[0..entry.path_length], path[0..entry.path_length]);
     return insertFileLocked(entry);
+}
+
+/// Retain the parent handle while modifying directory entries. A host symlink
+/// in a parent component must not redirect a link into another mount.
+fn confinedParent(base: std.Io.Dir, relative: []const u8, io: std.Io) Error!std.Io.Dir {
+    var parent = base.openDir(io, ".", .{}) catch return Error.IoFailed;
+    errdefer parent.close(io);
+    var parts = std.mem.splitScalar(u8, relative, '/');
+    while (parts.next()) |part| {
+        if (parts.index == null) break;
+        const child = parent.openDir(io, part, .{ .follow_symlinks = false }) catch |err| return switch (err) {
+            error.FileNotFound => Error.NotFound,
+            else => Error.NotDirectory,
+        };
+        parent.close(io);
+        parent = child;
+    }
+    return parent;
+}
+
+// Zig 0.16's Windows Io backend does not implement Dir.hardLink. Use both
+// pinned parent handles so a rename cannot redirect either end of the link.
+fn windowsHardLink(from_dir: std.Io.Dir, from: []const u8, to_dir: std.Io.Dir, to: []const u8) Error!void {
+    const w = std.os.windows;
+    var name_buffer: [maximum_path]u16 = undefined;
+    const length = std.unicode.wtf8ToWtf16Le(&name_buffer, from) catch return Error.InvalidArgument;
+    var name = w.UNICODE_STRING.init(name_buffer[0..length]);
+    const attributes: w.OBJECT.ATTRIBUTES = .{ .RootDirectory = from_dir.handle, .ObjectName = &name, .Attributes = .{} };
+    var file: w.HANDLE = undefined;
+    var status: w.IO_STATUS_BLOCK = undefined;
+    switch (w.ntdll.NtOpenFile(&file, .{ .STANDARD = .{ .RIGHTS = .{ .DELETE = true }, .SYNCHRONIZE = true } },
+        &attributes, &status, .{ .READ = true, .WRITE = true, .DELETE = true },
+        .{ .NON_DIRECTORY_FILE = true, .IO = .SYNCHRONOUS_NONALERT, .OPEN_REPARSE_POINT = true })) {
+        .SUCCESS => {},
+        .OBJECT_NAME_NOT_FOUND, .OBJECT_PATH_NOT_FOUND => return Error.NotFound,
+        .FILE_IS_A_DIRECTORY => return Error.IsDirectory,
+        .ACCESS_DENIED => return Error.ReadOnly,
+        else => return Error.IoFailed,
+    }
+    defer _ = w.ntdll.NtClose(file);
+    const LinkInfo = extern struct {
+        replace: u8 = 0,
+        parent: w.HANDLE,
+        length: u32,
+        name: [maximum_path]u16 = undefined,
+    };
+    var link = LinkInfo{ .parent = to_dir.handle, .length = 0 };
+    const count = std.unicode.wtf8ToWtf16Le(&link.name, to) catch return Error.InvalidArgument;
+    link.length = @intCast(count * @sizeOf(u16));
+    switch (w.ntdll.NtSetInformationFile(file, &status, &link, @sizeOf(LinkInfo), .Link)) {
+        .SUCCESS => return,
+        .OBJECT_NAME_COLLISION => return Error.Exists,
+        .ACCESS_DENIED, .MEDIA_WRITE_PROTECTED => return Error.ReadOnly,
+        .DISK_FULL => return Error.NoSpace,
+        .NOT_SAME_DEVICE => return Error.CrossDevice,
+        .NOT_SUPPORTED, .INVALID_DEVICE_REQUEST => return Error.NotSupported,
+        else => return Error.IoFailed,
+    }
+}
+
+pub fn hardLink(old: []const u8, new: []const u8) Error!void {
+    const io = active_io orelse return Error.NotAttached;
+    var old_buf: [maximum_path]u8 = undefined;
+    var new_buf: [maximum_path]u8 = undefined;
+    const source = try resolveAt(at_fdcwd, old, &old_buf);
+    const dest = try resolveAt(at_fdcwd, new, &new_buf);
+    const mount = mountOf(source);
+    if (mount != mountOf(dest)) return Error.CrossDevice;
+    if (mount == .title) return Error.ReadOnly;
+    const base = rootFor(mount) orelse return Error.NotAttached;
+    var old_name: [maximum_path]u8 = undefined;
+    var new_name: [maximum_path]u8 = undefined;
+    const from = hostRelative(source, &old_name, io, base) orelse return Error.NotFound;
+    const to = hostRelative(dest, &new_name, io, base) orelse return Error.NotFound;
+    if (std.mem.eql(u8, from, ".") or std.mem.eql(u8, to, ".")) return Error.IsDirectory;
+    const from_dir = try confinedParent(base, from, io);
+    defer from_dir.close(io);
+    const to_dir = try confinedParent(base, to, io);
+    defer to_dir.close(io);
+    const source_name = std.fs.path.basename(from);
+    const dest_name = std.fs.path.basename(to);
+    if (builtin.os.tag == .windows) return windowsHardLink(from_dir, source_name, to_dir, dest_name);
+    from_dir.hardLink(source_name, to_dir, dest_name, io, .{}) catch |err| return switch (err) {
+        error.PathAlreadyExists => Error.Exists,
+        error.FileNotFound => Error.NotFound,
+        error.CrossDevice => Error.CrossDevice,
+        error.ReadOnlyFileSystem, error.AccessDenied, error.PermissionDenied => Error.ReadOnly,
+        error.OperationUnsupported => Error.NotSupported,
+        else => Error.IoFailed,
+    };
+}
+
+pub fn readLink(raw: []const u8, out: []u8) Error!usize {
+    var storage: [maximum_path]u8 = undefined;
+    const path = try resolveAt(at_fdcwd, raw, &storage);
+    var info: Stat = undefined;
+    try statResolved(path, &info, false);
+    if (info.mode & 0o170000 != 0o120000) return Error.InvalidArgument;
+    const io = active_io orelse return Error.NotAttached;
+    const base = rootFor(mountOf(path)) orelse return Error.NotAttached;
+    var name: [maximum_path]u8 = undefined;
+    const relative = hostRelative(path, &name, io, base) orelse return Error.NotFound;
+    const parent = try confinedParent(base, relative, io);
+    defer parent.close(io);
+    var target_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const len = parent.readLink(io, std.fs.path.basename(relative), &target_buf) catch |err| return switch (err) {
+        error.NotLink => Error.InvalidArgument,
+        error.FileNotFound => Error.NotFound,
+        else => Error.IoFailed,
+    };
+    const target = target_buf[0..len];
+    if (target.len == 0 or target[0] == '/' or target[0] == '\\' or std.mem.indexOfScalar(u8, target, ':') != null) return Error.NotSupported;
+    for (target) |*c| {
+        if (c.* == '\\') c.* = '/';
+    }
+    const count = @min(out.len, target.len);
+    @memcpy(out[0..count], target[0..count]);
+    return count;
+}
+
+pub const StatFs = extern struct {
+    version: u32 = 0x20030518,
+    fs_type: u32 = 0,
+    flags: u64 = 0,
+    block_size: u64 = 0,
+    io_size: u64 = 0,
+    blocks: u64 = 0,
+    free_blocks: u64 = 0,
+    available: i64 = 0,
+    files: u64 = 0,
+    free_files: i64 = 0,
+    io_counts: [4]u64 = @splat(0),
+    spare: [10]u64 = @splat(0),
+    name_max: u32 = maximum_name,
+    owner: u32 = 0,
+    fsid: [2]i32 = @splat(0),
+    reserved: [80]u8 = @splat(0),
+    fs_name: [16]u8 = @splat(0),
+    from: [88]u8 = @splat(0),
+    mount: [88]u8 = @splat(0),
+};
+
+comptime {
+    std.debug.assert(@sizeOf(StatFs) == 472 and @offsetOf(StatFs, "mount") == 384);
+}
+
+const VolumeInfo = extern struct { block_size: u64, blocks: u64, free_blocks: u64, available: u64, files: u64, free_files: u64 };
+extern "c" fn guest_volume_info(handle: std.Io.File.Handle, out: *VolumeInfo) c_int;
+
+fn volumeForPath(path: []const u8, out: *StatFs) Error!void {
+    if (deviceForPath(path) != null or isDevlogTree(path) or isDevlogDirectory(path)) return Error.NotSupported;
+    const mount = mountOf(path);
+    const handle = if (mount == .title and title_archive != null) title_archive.?.file.handle else (rootFor(mount) orelse return Error.NotAttached).handle;
+    var volume: VolumeInfo = undefined;
+    if (guest_volume_info(handle, &volume) != 0) return Error.IoFailed;
+    out.* = .{
+        .flags = @intFromBool(mount == .title), .block_size = volume.block_size, .io_size = volume.block_size,
+        .blocks = volume.blocks, .free_blocks = volume.free_blocks, .available = @intCast(volume.available),
+        .files = volume.files, .free_files = @intCast(volume.free_files),
+    };
+    const name = mountName(mount);
+    @memcpy(out.mount[0..name.len], name);
+    @memcpy(out.from[0..name.len], name);
+    @memcpy(out.fs_name[0..3], "vfs");
+}
+
+pub fn statFs(raw: []const u8, out: *StatFs) Error!void {
+    var storage: [maximum_path]u8 = undefined;
+    const path = try resolveAt(at_fdcwd, raw, &storage);
+    var info: Stat = undefined;
+    try statResolved(path, &info, true);
+    return volumeForPath(path, out);
+}
+
+pub fn fstatFs(fd: i32, out: *StatFs) Error!void {
+    table_lock.lock();
+    defer table_lock.unlock();
+    const slot = slotOf(fd) orelse return Error.BadDescriptor;
+    const entry = &slot.*.?;
+    if (entry.virtual_socket) return Error.NotSupported;
+    return volumeForPath(entry.path(), out);
 }
 
 /// Creates the directories leading to a file a title is about to write.
@@ -1333,7 +1638,9 @@ fn ensureParentDirectory(relative: []const u8, io: std.Io, directory: std.Io.Dir
 
 /// Creates a directory inside a writable mount, or accepts the diagnostic
 /// directories. Everything a title ships stays read-only.
-pub fn makeDirectory(path: []const u8) Error!void {
+pub fn makeDirectory(raw: []const u8) Error!void {
+    var storage: [maximum_path]u8 = undefined;
+    const path = try resolveAt(at_fdcwd, raw, &storage);
     if (isDevlogDirectory(path)) return;
     const mount = mountOf(path);
     if (mount == .title) return Error.ReadOnly;
@@ -1348,7 +1655,11 @@ pub fn makeDirectory(path: []const u8) Error!void {
 /// Atomically publishes a file or directory under another name in the same
 /// writable guest mount. In particular, database CURRENT/manifest replacement
 /// must not delete the destination before the host rename succeeds.
-pub fn rename(old_path: []const u8, new_path: []const u8) Error!void {
+pub fn rename(old: []const u8, new: []const u8) Error!void {
+    var src: [maximum_path]u8 = undefined;
+    var dest: [maximum_path]u8 = undefined;
+    const old_path = try resolveAt(at_fdcwd, old, &src);
+    const new_path = try resolveAt(at_fdcwd, new, &dest);
     const old_mount = mountOf(old_path);
     const new_mount = mountOf(new_path);
     if (old_mount == .title or new_mount == .title) return Error.ReadOnly;
@@ -1492,8 +1803,15 @@ pub fn close(descriptor: i32) Error!void {
     table_lock.lock();
     defer table_lock.unlock();
 
-    const slot = slotOf(descriptor) orelse return Error.BadDescriptor;
-    const entry = slot.* orelse return Error.BadDescriptor;
+    try closeLocked(descriptorSlot(descriptor) orelse return Error.BadDescriptor);
+}
+
+fn closeLocked(handle: *?Descriptor) Error!void {
+    const slot = &open_files[handle.*.?.file];
+    const entry = &(slot.*.?);
+    handle.* = null;
+    entry.references -= 1;
+    if (entry.references != 0) return;
     if (entry.file) |file| {
         const io = active_io orelse return Error.NotAttached;
         file.close(io);
@@ -1511,97 +1829,30 @@ pub fn close(descriptor: i32) Error!void {
 /// Reads from the descriptor's own position and advances it.
 pub fn read(descriptor: i32, buffer: []u8) Error!usize {
     table_lock.lock();
-    const slot = slotOf(descriptor) orelse {
-        table_lock.unlock();
-        return Error.BadDescriptor;
-    };
-    if (slot.* == null) {
-        table_lock.unlock();
-        return Error.BadDescriptor;
-    }
-    const offset = slot.*.?.offset;
-    const device = slot.*.?.device;
-    const virtual_socket = slot.*.?.virtual_socket;
-    if (slot.*.?.directory != null or slot.*.?.archive_dir != null or slot.*.?.diagnostic_directory) {
-        table_lock.unlock();
-        return Error.NotSupported;
-    }
-    if (virtual_socket) {
-        table_lock.unlock();
+    defer table_lock.unlock();
+    const slot = slotOf(descriptor) orelse return Error.BadDescriptor;
+    const entry = &slot.*.?;
+    if (entry.virtual_socket) {
         if (buffer.len == 0 or virtual_socket_signal.swap(0, .acq_rel) == 0) return 0;
         buffer[0] = 0;
         return 1;
     }
-    if (slot.*.?.memory) |memory| {
-        table_lock.unlock();
-        if (offset >= memory.len) return 0;
-        const available = memory.len - offset;
-        const count = @min(buffer.len, available);
-        @memcpy(buffer[0..count], memory[offset .. offset + count]);
-        table_lock.lock();
-        defer table_lock.unlock();
-        if (slot.*) |*entry| {
-            if (entry.descriptor == descriptor and entry.memory != null) entry.offset = offset + count;
-        }
-        return count;
-    }
-    const file = slot.*.?.file orelse {
-        // Archive descriptors stream through the reader's block cache. The
-        // mount globals are copied under the lock; the read itself runs
-        // outside it, as host file reads do.
-        if (slot.*.?.archive_node) |node| {
-            const archive = title_archive;
-            const io = active_io;
-            table_lock.unlock();
-            const count = try readArchiveFile(archive orelse return Error.NotAttached, node, io orelse return Error.NotAttached, buffer, offset);
-            table_lock.lock();
-            defer table_lock.unlock();
-            if (slot.*) |*entry| {
-                if (entry.descriptor == descriptor and entry.archive_node == node) entry.offset = offset + count;
-            }
-            return count;
-        }
-        table_lock.unlock();
-        // The entropy device is read like a file even though nothing is stored
-        // behind it, which is the one exception to a device having no contents.
-        if (device == .random) return fillWithEntropy(buffer);
-        return Error.NotSupported;
-    };
-    table_lock.unlock();
-
-    // Looked up only once the descriptor is known to be a file: what a
-    // descriptor *is* does not depend on whether a mount happens to be
-    // attached, and diagnosing it by the mount would mislabel a device.
-    const io = active_io orelse return Error.NotAttached;
-    const count = try readHostFile(file, io, buffer, offset);
-
-    table_lock.lock();
-    defer table_lock.unlock();
-    // The descriptor may have been closed while the read ran; advancing a
-    // reused slot would corrupt an unrelated file's position.
-    if (slot.*) |*entry| {
-        if (entry.file) |current| {
-            if (entry.descriptor == descriptor and current.handle == file.handle) entry.offset = offset + count;
-        }
-    }
+    const count = try readAtLocked(entry, buffer, entry.offset);
+    if (entry.device == null) entry.offset += count;
     return count;
 }
 
 /// Reads from an explicit offset without disturbing the descriptor's position.
 pub fn pread(descriptor: i32, buffer: []u8, offset: u64) Error!usize {
     table_lock.lock();
-    const slot = slotOf(descriptor) orelse {
-        table_lock.unlock();
-        return Error.BadDescriptor;
-    };
-    const entry = slot.* orelse {
-        table_lock.unlock();
-        return Error.BadDescriptor;
-    };
+    defer table_lock.unlock();
+    const slot = slotOf(descriptor) orelse return Error.BadDescriptor;
+    return readAtLocked(&slot.*.?, buffer, offset);
+}
+
+fn readAtLocked(entry: *const OpenFile, buffer: []u8, offset: u64) Error!usize {
     const archive = title_archive;
     const reader_io = active_io;
-    table_lock.unlock();
-
     if (entry.directory != null or entry.archive_dir != null or entry.diagnostic_directory) return Error.NotSupported;
     if (entry.memory) |memory| {
         if (offset >= memory.len) return 0;
@@ -1684,28 +1935,17 @@ pub fn write(descriptor: i32, buffer: []const u8) Error!usize {
     const io = active_io orelse return Error.NotAttached;
 
     table_lock.lock();
-    const slot = slotOf(descriptor) orelse {
-        table_lock.unlock();
-        return Error.BadDescriptor;
-    };
-    const entry = if (slot.*) |*value| value else {
-        table_lock.unlock();
-        return Error.BadDescriptor;
-    };
-    if (!entry.diagnostic_log and !entry.writable) {
-        table_lock.unlock();
-        return Error.ReadOnly;
-    }
-    const file = entry.file orelse {
-        table_lock.unlock();
-        return Error.BadDescriptor;
-    };
-    const offset = entry.offset;
-    entry.offset +|= buffer.len;
-    entry.size = @max(entry.size, entry.offset);
-    table_lock.unlock();
-
+    defer table_lock.unlock();
+    const slot = slotOf(descriptor) orelse return Error.BadDescriptor;
+    const entry = &slot.*.?;
+    if (!entry.diagnostic_log and !entry.writable) return Error.ReadOnly;
+    const file = entry.file orelse return Error.BadDescriptor;
+    const offset = if (entry.status_flags & O.append != 0) file.length(io) catch return Error.IoFailed else entry.offset;
+    const end = std.math.add(u64, offset, buffer.len) catch return Error.InvalidArgument;
+    if (end > std.math.maxInt(i64)) return Error.InvalidArgument;
     file.writePositionalAll(io, buffer, offset) catch return Error.IoFailed;
+    entry.offset = end;
+    entry.size = @max(entry.size, entry.offset);
     return buffer.len;
 }
 
@@ -1841,6 +2081,7 @@ fn guestTimespec(timestamp: std.Io.Timestamp) Timespec {
 
 fn fillHostStat(out: *Stat, info: std.Io.File.Stat) void {
     fillStat(out, info.size, info.kind == .directory);
+    if (info.kind == .sym_link) out.mode = 0o120777;
     // Resource catalogs use mtime to decide whether to read their contents.
     // Reporting zero makes the first lookup match an uninitialized cache.
     out.mtim = guestTimespec(info.mtime);
@@ -1859,6 +2100,15 @@ fn fillDeviceStat(out: *Stat) void {
 }
 
 pub fn stat(path: []const u8, out: *Stat) Error!void {
+    return statAt(at_fdcwd, path, out, true);
+}
+
+pub fn statAt(fd: i32, raw: []const u8, out: *Stat, follow: bool) Error!void {
+    var storage: [maximum_path]u8 = undefined;
+    return statResolved(try resolveAt(fd, raw, &storage), out, follow);
+}
+
+fn statResolved(path: []const u8, out: *Stat, follow: bool) Error!void {
     if (isDevlogDirectory(path)) {
         fillStat(out, 0, true);
         out.mode = mode_ifdir | mode_read_write;
@@ -1895,7 +2145,7 @@ pub fn stat(path: []const u8, out: *Stat) Error!void {
         }
     }
 
-    const info = directory.statFile(io, relative, .{}) catch |err| switch (err) {
+    const info = directory.statFile(io, relative, .{ .follow_symlinks = follow }) catch |err| switch (err) {
         error.FileNotFound, error.NotDir, error.BadPathName => {
             if (mountOf(path) == .title) {
                 if (font_substitutes.forPath(relative)) |substitute| {
@@ -2649,14 +2899,14 @@ test "descriptor identities share a namespace and preserve the live file limit" 
     try testing.expect(device > directory);
     try close(device);
 
-    var descriptors: [maximum_open_files]i32 = undefined;
-    for (&descriptors) |*fd| fd.* = try openVirtualSocket();
-    try testing.expect(descriptors[0] > device);
+    var test_handles: [maximum_open_files]i32 = undefined;
+    for (&test_handles) |*fd| fd.* = try openVirtualSocket();
+    try testing.expect(test_handles[0] > device);
     try testing.expectError(Error.TooManyOpenFiles, openVirtualSocket());
-    try close(descriptors[0]);
+    try close(test_handles[0]);
     const replacement = try openVirtualSocket();
-    try testing.expect(replacement > descriptors[descriptors.len - 1]);
-    try testing.expect(!isVirtualSocket(descriptors[0]));
+    try testing.expect(replacement > test_handles[test_handles.len - 1]);
+    try testing.expect(!isVirtualSocket(test_handles[0]));
     try testing.expect(isVirtualSocket(replacement));
     try testing.expectEqual(maximum_open_files, openCount());
 }

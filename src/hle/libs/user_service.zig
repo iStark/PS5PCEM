@@ -102,6 +102,10 @@ fn terminate() callconv(abi.guest) i32 {
 
 fn getInitialUser(output: ?*i32) callconv(abi.guest) i32 {
     if (requireInitialized()) |status| return status;
+    return getForegroundUser(output);
+}
+
+fn getForegroundUser(output: ?*i32) callconv(abi.guest) i32 {
     const user_id = output orelse return error_invalid_argument;
     user_id.* = primary_user_id;
     return errno.ok;
@@ -199,6 +203,7 @@ pub const exports = [_]symbols.Export{
     .{ .name = "sceUserServiceInitialize", .function = trace.wrap("sceUserServiceInitialize", &initialize), .expect_id = "j3YMu1MVNNo" },
     .{ .name = "sceUserServiceTerminate", .function = trace.wrap("sceUserServiceTerminate", &terminate), .expect_id = "bwFjS+bX9mA" },
     .{ .name = "sceUserServiceGetInitialUser", .function = trace.wrap("sceUserServiceGetInitialUser", &getInitialUser), .expect_id = "CdWp0oHWGr0" },
+    .{ .name = "sceUserServiceGetForegroundUser", .function = trace.wrap("sceUserServiceGetForegroundUser", &getForegroundUser), .expect_id = "eNb53LQJmIM" },
     .{ .name = "sceUserServiceGetEvent", .function = trace.wrap("sceUserServiceGetEvent", &getEvent), .expect_id = "yH17Q6NWtVg" },
     .{ .name = "sceUserServiceGetLoginUserIdList", .function = trace.wrap("sceUserServiceGetLoginUserIdList", &getLoginUserIdList), .expect_id = "fPhymKNvK-A" },
     .{ .name = "sceUserServiceGetUserName", .function = trace.wrap("sceUserServiceGetUserName", &getUserName), .expect_id = "1xxcMiGu2fo" },
@@ -245,6 +250,9 @@ test "user service publishes one login session" {
     try std.testing.expectEqual(error_no_event, getEvent(&event));
     try std.testing.expectEqual(errno.ok, terminate());
     try std.testing.expectEqual(error_not_initialized, getInitialUser(&user_id));
+    try std.testing.expectEqual(errno.ok, getForegroundUser(&user_id));
+    try std.testing.expectEqual(primary_user_id, user_id);
+    try std.testing.expectEqual(error_invalid_argument, getForegroundUser(null));
 }
 
 test "user service exports use the catalogued NIDs" {

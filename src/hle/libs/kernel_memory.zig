@@ -487,6 +487,13 @@ pub fn isGuestStackRange(address: u64, length: u64) bool {
     return mapping.kind == .stack and end <= mapping.end();
 }
 
+pub fn isGuestRangeWritable(address: usize, length: usize) bool {
+    if (length == 0) return true;
+    if (address == 0 or length > std.math.maxInt(usize) - address) return false;
+    const space = attachedAddressSpace() orelse return true;
+    return space.isWritable(address, length) or memory.isHostRangeWritable(address, length);
+}
+
 pub fn deinit() void {
     pool_lock.lock();
     defer pool_lock.unlock();

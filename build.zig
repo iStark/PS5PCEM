@@ -473,6 +473,7 @@ pub fn build(b: *std.Build) void {
         .files = &.{
             "src/hle/codecs/libatrac9_utility.c",
             "src/hle/codecs/minimp3_impl.c",
+            "src/hle/volume_info.c",
         },
         .flags = &.{ "-std=c99", "-O2" },
     });

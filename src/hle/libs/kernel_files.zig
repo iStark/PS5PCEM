@@ -80,9 +80,16 @@ fn posixFail(err: Error) i64 {
 fn spanOf(path: ?[*:0]const u8) ?[]const u8 {
     const pointer = path orelse return null;
     const bytes: [*]const u8 = @ptrCast(pointer);
-    const end = std.mem.indexOfScalar(u8, bytes[0 .. filesystem.maximum_path + 1], 0) orelse
-        return null;
-    return bytes[0..end];
+    const address = @intFromPtr(bytes);
+    if (address > std.math.maxInt(usize) - (filesystem.maximum_path + 1)) return null;
+    var start: usize = 0;
+    while (start <= filesystem.maximum_path) {
+        const chunk = @min(4096 - ((address + start) % 4096), filesystem.maximum_path + 1 - start);
+        if (!memory_api.isGuestRangeAccessible(address + start, chunk)) return null;
+        if (std.mem.indexOfScalar(u8, bytes[start..][0..chunk], 0)) |end| return bytes[0 .. start + end];
+        start += chunk;
+    }
+    return null;
 }
 
 /// Checks a buffer the guest asked firmware to fill.
@@ -94,14 +101,14 @@ fn spanOf(path: ?[*:0]const u8) ?[]const u8 {
 fn writableSlice(buffer: ?[*]u8, length: usize) ?[]u8 {
     const bytes = buffer orelse return null;
     if (length == 0) return bytes[0..0];
-    if (!memory_api.isGuestRangeAccessible(@intFromPtr(bytes), length)) return null;
+    if (!memory_api.isGuestRangeWritable(@intFromPtr(bytes), length)) return null;
     return bytes[0..length];
 }
 
 /// Checks a record the guest asked firmware to fill.
 fn writableRecord(comptime T: type, record: ?*T) ?*T {
     const pointer = record orelse return null;
-    if (!memory_api.isGuestRangeAccessible(@intFromPtr(pointer), @sizeOf(T))) return null;
+    if (!memory_api.isGuestRangeWritable(@intFromPtr(pointer), @sizeOf(T))) return null;
     return pointer;
 }
 
@@ -338,6 +345,24 @@ fn posixLseek(descriptor: i32, offset: i64, whence: i32) callconv(abi.guest) i64
     return filesystem.seek(descriptor, offset, whence) catch |err| posixFail(err);
 }
 
+fn posixCount(result: i64) i64 {
+    if (result >= 0) return result;
+    runtime_api.setPosixErrno(errno.kernelToPosix(@intCast(result)));
+    return -1;
+}
+
+fn posixPread(descriptor: i32, buffer: ?[*]u8, length: usize, offset: i64) callconv(abi.guest) i64 {
+    return posixCount(kernelPread(descriptor, buffer, length, offset));
+}
+
+fn posixPwrite(descriptor: i32, buffer: ?[*]const u8, length: usize, offset: i64) callconv(abi.guest) i64 {
+    return posixCount(kernelPwrite(descriptor, buffer, length, offset));
+}
+
+fn posixGetdirentries(fd: i32, buffer: ?[*]u8, length: usize, position: ?*u64) callconv(abi.guest) i64 {
+    return posixCount(kernelGetdirentries(fd, buffer, length, position));
+}
+
 fn posixStat(path: ?[*:0]const u8, out: ?*filesystem.Stat) callconv(abi.guest) i64 {
     const name = spanOf(path) orelse return posixFail(Error.InvalidArgument);
     const record = writableRecord(filesystem.Stat, out) orelse return posixFail(Error.InvalidArgument);
@@ -364,7 +389,136 @@ fn posixFtruncate(descriptor: i32, length: i64) callconv(abi.guest) i64 {
     return 0;
 }
 
+fn failNumber(number: i32) i64 {
+    runtime_api.setPosixErrno(number);
+    return -1;
+}
+
+fn posixChdir(path: ?[*:0]const u8) callconv(abi.guest) i64 {
+    filesystem.changeDirectory(spanOf(path) orelse return failNumber(errno.Posix.efault)) catch |err| return posixFail(err);
+    return 0;
+}
+
+fn posixGetcwd(out: ?[*]u8, size: usize) callconv(abi.guest) i64 {
+    var storage: [filesystem.maximum_path]u8 = undefined;
+    const cwd = filesystem.currentDirectory(&storage);
+    if (size <= cwd.len) return failNumber(errno.Posix.erange);
+    const bytes = writableSlice(out, cwd.len + 1) orelse return failNumber(errno.Posix.efault);
+    @memcpy(bytes[0..cwd.len], cwd);
+    bytes[cwd.len] = 0;
+    return 0;
+}
+
+fn posixOpenAt(fd: i32, path: ?[*:0]const u8, flags: i32, _: u16) callconv(abi.guest) i64 {
+    const name = spanOf(path) orelse return failNumber(errno.Posix.efault);
+    return filesystem.openAt(fd, name, flags) catch |err| posixFail(err);
+}
+
+const at_symlink_nofollow = 0x200;
+fn posixFstatAt(fd: i32, path: ?[*:0]const u8, out: ?*filesystem.Stat, flags: i32) callconv(abi.guest) i64 {
+    if (flags & ~@as(i32, at_symlink_nofollow) != 0) return failNumber(errno.Posix.einval);
+    const name = spanOf(path) orelse return failNumber(errno.Posix.efault);
+    const record = writableRecord(filesystem.Stat, out) orelse return failNumber(errno.Posix.efault);
+    filesystem.statAt(fd, name, record, flags == 0) catch |err| return posixFail(err);
+    return 0;
+}
+
+fn posixLstat(path: ?[*:0]const u8, out: ?*filesystem.Stat) callconv(abi.guest) i64 {
+    return posixFstatAt(filesystem.at_fdcwd, path, out, at_symlink_nofollow);
+}
+
+fn posixTruncate(path: ?[*:0]const u8, size: i64) callconv(abi.guest) i64 {
+    if (size < 0) return failNumber(errno.Posix.einval);
+    const name = spanOf(path) orelse return failNumber(errno.Posix.efault);
+    const fd = filesystem.open(name, filesystem.O.wronly) catch |err| return posixFail(err);
+    defer filesystem.close(fd) catch {};
+    return posixFtruncate(fd, size);
+}
+
+fn posixLink(from: ?[*:0]const u8, to: ?[*:0]const u8) callconv(abi.guest) i64 {
+    const source = spanOf(from) orelse return failNumber(errno.Posix.efault);
+    const dest = spanOf(to) orelse return failNumber(errno.Posix.efault);
+    filesystem.hardLink(source, dest) catch |err| return posixFail(err);
+    return 0;
+}
+
+fn posixReadlink(path: ?[*:0]const u8, out: ?[*]u8, size: usize) callconv(abi.guest) i64 {
+    if (size == 0) return failNumber(errno.Posix.einval);
+    const name = spanOf(path) orelse return failNumber(errno.Posix.efault);
+    const bytes = writableSlice(out, size) orelse return failNumber(errno.Posix.efault);
+    return @intCast(filesystem.readLink(name, bytes) catch |err| return posixFail(err));
+}
+
+fn posixStatFs(path: ?[*:0]const u8, out: ?*filesystem.StatFs) callconv(abi.guest) i64 {
+    const name = spanOf(path) orelse return failNumber(errno.Posix.efault);
+    const record = writableRecord(filesystem.StatFs, out) orelse return failNumber(errno.Posix.efault);
+    filesystem.statFs(name, record) catch |err| return posixFail(err);
+    return 0;
+}
+
+fn posixFstatFs(fd: i32, out: ?*filesystem.StatFs) callconv(abi.guest) i64 {
+    const record = writableRecord(filesystem.StatFs, out) orelse return failNumber(errno.Posix.efault);
+    filesystem.fstatFs(fd, record) catch |err| return posixFail(err);
+    return 0;
+}
+
+fn pathLimit(key: i32) i64 {
+    return switch (key) {
+        4 => 255, // _PC_NAME_MAX
+        5 => filesystem.maximum_path + 1, // _PC_PATH_MAX includes the terminator
+        7, 8 => 1, // _PC_CHOWN_RESTRICTED, _PC_NO_TRUNC
+        1, 2, 3, 6, 9 => -1, // indeterminate for this mount, preserve errno
+        else => failNumber(errno.Posix.einval),
+    };
+}
+
+fn posixPathconf(path: ?[*:0]const u8, key: i32) callconv(abi.guest) i64 {
+    const name = spanOf(path) orelse return failNumber(errno.Posix.efault);
+    var info: filesystem.Stat = undefined;
+    filesystem.stat(name, &info) catch |err| return posixFail(err);
+    return pathLimit(key);
+}
+
+fn posixFpathconf(fd: i32, key: i32) callconv(abi.guest) i64 {
+    var info: filesystem.Stat = undefined;
+    filesystem.fstat(fd, &info) catch |err| return posixFail(err);
+    return pathLimit(key);
+}
+
+fn posixDup2(from: i32, to: i32) callconv(abi.guest) i64 {
+    return filesystem.duplicate(from, to, true) catch |err| posixFail(err);
+}
+
+pub fn posixFcntl(fd: i32, command: i32, argument: i32) callconv(abi.guest) i64 {
+    const result = switch (command) {
+        0 => filesystem.duplicate(fd, argument, false),
+        1 => filesystem.descriptorFlags(fd, null),
+        2 => filesystem.descriptorFlags(fd, argument),
+        3 => filesystem.fileFlags(fd, null),
+        4 => filesystem.fileFlags(fd, argument),
+        else => {
+            _ = filesystem.descriptorFlags(fd, null) catch |err| return posixFail(err);
+            return failNumber(errno.Posix.enotsup);
+        },
+    };
+    return result catch |err| if (err == Error.NotSupported) failNumber(errno.Posix.enotsup) else posixFail(err);
+}
+
 pub const exports = [_]symbols.Export{
+    .{ .name = "_fstatfs", .function = trace.wrap("_fstatfs", &posixFstatFs), .expect_id = "17Mfe1B3X6U" },
+    .{ .name = "chdir", .function = trace.wrap("chdir", &posixChdir), .expect_id = "6mMQ1MSPW-Q" },
+    .{ .name = "lstat", .function = trace.wrap("lstat", &posixLstat), .expect_id = "DRGXpDDh8Ng" },
+    .{ .name = "link", .function = trace.wrap("link", &posixLink), .expect_id = "Pd7KtJ1gybk" },
+    .{ .name = "__getcwd", .function = trace.wrap("__getcwd", &posixGetcwd), .expect_id = "Qsxbb+aty0U" },
+    .{ .name = "_dup2", .function = trace.wrap("_dup2", &posixDup2), .expect_id = "W8f1adVl+48" },
+    .{ .name = "truncate", .function = trace.wrap("truncate", &posixTruncate), .expect_id = "ayrtszI7GBg" },
+    .{ .name = "_openat", .function = trace.wrap("_openat", &posixOpenAt), .expect_id = "bGVEgWXy6dg" },
+    .{ .name = "_fpathconf", .function = trace.wrap("_fpathconf", &posixFpathconf), .expect_id = "cZq1zIzFN7s" },
+    .{ .name = "statfs", .function = trace.wrap("statfs", &posixStatFs), .expect_id = "ngZnQWyUvGI" },
+    .{ .name = "pathconf", .function = trace.wrap("pathconf", &posixPathconf), .expect_id = "oc98+zOImus" },
+    .{ .name = "readlink", .function = trace.wrap("readlink", &posixReadlink), .expect_id = "pd02UI9TbOA" },
+    .{ .name = "_fcntl", .function = trace.wrap("_fcntl", &posixFcntl), .expect_id = "t0fXUzq61Z4" },
+    .{ .name = "fstatat", .function = trace.wrap("fstatat", &posixFstatAt), .expect_id = "t6haf4s-eE0" },
     .{ .name = "sceKernelRename", .function = trace.wrap("sceKernelRename", &kernelRename), .expect_id = "52NcYU9+lEo" },
     .{ .name = "rename", .function = trace.wrap("rename", &posixRename), .expect_id = "NN01qLRhiqU" },
     .{ .name = "sceKernelSync", .function = trace.wrap("sceKernelSync", &kernelSync), .expect_id = "uvT2iYBBnkY" },
@@ -391,6 +545,8 @@ pub const exports = [_]symbols.Export{
     .{ .name = "close", .function = trace.wrap("close", &posixClose), .expect_id = "bY-PO6JhzhQ" },
     .{ .name = "_close", .function = trace.wrap("_close", &posixClose), .expect_id = "NNtFaKJbPt0" },
     .{ .name = "read", .function = trace.wrap("read", &posixRead), .expect_id = "AqBioC2vF3I" },
+    .{ .name = "pread", .function = trace.wrap("pread", &posixPread), .expect_id = "ezv-RSBNKqI" },
+    .{ .name = "pwrite", .function = trace.wrap("pwrite", &posixPwrite), .expect_id = "C2kJ-byS5rM" },
     .{ .name = "_read", .function = trace.wrap("_read", &posixRead), .expect_id = "DRuBt2pvICk" },
     .{ .name = "write", .function = trace.wrap("write", &posixWrite), .expect_id = "FN4gaPmuFV8" },
     .{ .name = "_write", .function = trace.wrap("_write", &posixWrite), .expect_id = "FxVZqBAA7ks" },
@@ -398,6 +554,8 @@ pub const exports = [_]symbols.Export{
     .{ .name = "lseek", .function = trace.wrap("lseek", &posixLseek), .expect_id = "Oy6IpwgtYOk" },
     .{ .name = "stat", .function = trace.wrap("stat", &posixStat), .expect_id = "E6ao34wPw+U" },
     .{ .name = "fstat", .function = trace.wrap("fstat", &posixFstat), .expect_id = "mqQMh1zPPT8" },
+    .{ .name = "_fstat", .function = trace.wrap("_fstat", &posixFstat) },
+    .{ .name = "_getdirentries", .function = trace.wrap("_getdirentries", &posixGetdirentries) },
     .{ .name = "ftruncate", .function = trace.wrap("ftruncate", &posixFtruncate), .expect_id = "ih4CD9-gghM" },
 };
 
@@ -555,6 +713,11 @@ test "positional save writes and truncation persist without moving the cursor" {
     try testing.expectEqual(@as(i64, 3), kernelLseek(fd, 3, filesystem.Seek.set));
     try testing.expectEqual(errno.ok, kernelFtruncate(fd, 8));
     try testing.expectEqual(@as(i64, 4), kernelPwrite(fd, "save", 4, 1));
+    var window: [2]u8 = undefined;
+    try testing.expectEqual(@as(i64, 2), posixPread(fd, &window, window.len, 2));
+    try testing.expectEqualStrings("av", &window);
+    try testing.expectEqual(@as(i64, 2), posixPwrite(fd, "av", 2, 2));
+    try testing.expectEqual(@as(i64, -1), posixPread(fd, &window, window.len, -1));
     try testing.expectEqual(@as(i64, 3), kernelLseek(fd, 0, filesystem.Seek.cur));
     try testing.expectEqual(@as(i64, 0), posixFtruncate(fd, 5));
     try testing.expectEqual(@as(i64, 3), kernelLseek(fd, 0, filesystem.Seek.cur));
@@ -719,4 +882,74 @@ test "registered POSIX write persists temporary saves and preserves descriptor e
     const socket = try filesystem.openVirtualSocket();
     defer filesystem.close(socket) catch {};
     try testing.expectEqual(@as(i64, 4), write_file(socket, "wake", 4));
+}
+
+test "libkernel libc file imports share offsets and keep descriptor flags independent" {
+    var fixture = try Fixture.init();
+    defer fixture.deinit();
+    filesystem.attachTemporaryData(fixture.tmp.dir);
+    const fd: i32 = @intCast(posixOpen("/temp0/data.bin", filesystem.O.rdwr, 0));
+    try testing.expect(fd >= filesystem.first_descriptor);
+    try testing.expectEqual(0, posixFcntl(fd, 2, 1));
+    const alias: i32 = @intCast(posixFcntl(fd, 0, 40));
+    try testing.expectEqual(40, alias);
+    try testing.expectEqual(0, posixFcntl(alias, 1, 0));
+    try testing.expectEqual(1, posixFcntl(fd, 1, 0));
+    var bytes: [2]u8 = undefined;
+    try testing.expectEqual(2, posixRead(fd, &bytes, 2));
+    try testing.expectEqualStrings("01", &bytes);
+    try testing.expectEqual(2, posixRead(alias, &bytes, 2));
+    try testing.expectEqualStrings("23", &bytes);
+    try testing.expectEqual(-1, posixDup2(-1, fd));
+    try testing.expectEqual(fd, posixDup2(alias, fd));
+    try testing.expectEqual(0, posixFcntl(fd, 1, 0));
+    try testing.expectEqual(0, posixFcntl(alias, 4, filesystem.O.append));
+    try testing.expectEqual(filesystem.O.rdwr | filesystem.O.append, posixFcntl(fd, 3, 0));
+    try testing.expectEqual(0, posixClose(alias));
+    try testing.expectEqual(1, posixWrite(fd, "x", 1));
+    try testing.expectEqual(11, posixLseek(fd, 0, filesystem.Seek.cur));
+    try testing.expectEqual(0, posixClose(fd));
+}
+
+test "libkernel libc resolves cwd and directory descriptors within guest mounts" {
+    var fixture = try Fixture.init();
+    defer fixture.deinit();
+    filesystem.attachTemporaryData(fixture.tmp.dir);
+    try fixture.tmp.dir.createDir(testing.io, "sub", .default_dir);
+    try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "sub/child", .data = "abc" });
+    const root: i32 = @intCast(posixOpen("/temp0", filesystem.O.directory, 0));
+    try testing.expect(root >= filesystem.first_descriptor);
+    try testing.expectEqual(0, posixChdir("/temp0/sub"));
+    var cwd = [_]u8{0xaa} ** 20;
+    try testing.expectEqual(-1, posixGetcwd(&cwd, 5));
+    try testing.expectEqual(0xaa, cwd[0]);
+    try testing.expectEqual(0, posixGetcwd(&cwd, cwd.len));
+    try testing.expectEqualStrings("/temp0/sub", std.mem.sliceTo(&cwd, 0));
+    var info: filesystem.Stat = undefined;
+    try testing.expectEqual(0, posixFstatAt(root, "data.bin", &info, 0));
+    try testing.expectEqual(10, info.size);
+    try testing.expectEqual(0, posixLstat("child", &info));
+    try testing.expectEqual(3, info.size);
+    const file: i32 = @intCast(posixOpenAt(root, "sub/child", 0, 0));
+    try testing.expect(file >= filesystem.first_descriptor);
+    try testing.expectEqual(-1, posixFstatAt(file, "child", &info, 0));
+    try testing.expectEqual(0, posixFstatAt(-1, "/temp0/data.bin", &info, 0));
+    try testing.expectEqual(255, posixFpathconf(file, 4));
+    try testing.expectEqual(255, posixPathconf("child", 4));
+    try testing.expectEqual(-1, posixReadlink("child", &cwd, cwd.len));
+    try testing.expectEqual(0, posixLink("child", "linked"));
+    try testing.expectEqual(-1, posixLink("child", "linked"));
+    try testing.expectEqual(0, posixTruncate("linked", 2));
+    try testing.expectEqual(0, posixFstat(file, &info));
+    try testing.expectEqual(2, info.size);
+    try testing.expectEqual(-1, posixLink("child", "/app0/other"));
+    var volume: filesystem.StatFs = undefined;
+    try testing.expectEqual(0, posixFstatFs(file, &volume));
+    try testing.expect(volume.block_size > 0 and volume.blocks > 0);
+    try testing.expectEqualStrings("/temp0", std.mem.sliceTo(&volume.mount, 0));
+    try testing.expectEqual(0, posixStatFs("/app0/data.bin", &volume));
+    try testing.expectEqual(1, volume.flags);
+    try testing.expectEqual(0, posixChdir(".."));
+    try testing.expectEqual(0, posixGetcwd(&cwd, cwd.len));
+    try testing.expectEqualStrings("/temp0", std.mem.sliceTo(&cwd, 0));
 }

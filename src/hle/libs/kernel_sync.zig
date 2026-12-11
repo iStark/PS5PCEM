@@ -906,6 +906,14 @@ pub fn pthread_mutex_init(
     return posixStatus(scePthreadMutexInit(mutex, attr, null));
 }
 
+fn libcMutexInit(mutex: ?*MutexHandle, attr: ?*const MutexAttrHandle) callconv(abi.guest) i32 {
+    if (attr != null) return scePthreadMutexInit(mutex, attr, null);
+    const output = mutex orelse return KernelError.einval.raw();
+    const manager = activeManager() orelse return KernelError.enosys.raw();
+    manager.createMutex(output, .{ .kind = 1 }, .explicit_attr) catch |err| return kernelStatus(err);
+    return errno.ok;
+}
+
 pub fn scePthreadMutexDestroy(mutex: ?*MutexHandle) callconv(abi.guest) i32 {
     const output = mutex orelse return KernelError.einval.raw();
     const manager = activeManager() orelse return KernelError.enosys.raw();
@@ -1721,6 +1729,8 @@ pub const exports = [_]symbols.Export{
     .{ .name = "scePthreadMutexUnlock", .function = trace.wrap("scePthreadMutexUnlock", &scePthreadMutexUnlock), .expect_id = "tn3VlD0hG60" },
     .{ .name = "pthread_mutex_unlock", .function = trace.wrap("pthread_mutex_unlock", &pthread_mutex_unlock), .expect_id = "2Z+PpY6CaJg" },
     .{ .name = "scePthreadMutexattrInit", .function = trace.wrap("scePthreadMutexattrInit", &scePthreadMutexattrInit), .expect_id = "F8bUHwAG284" },
+    .{ .name = "scePthreadMutexattrInitForInternalLibc", .function = trace.wrap("scePthreadMutexattrInitForInternalLibc", &scePthreadMutexattrInit), .expect_id = "n2MMpvU8igI" },
+    .{ .name = "scePthreadMutexInitForInternalLibc", .function = trace.wrap("scePthreadMutexInitForInternalLibc", &libcMutexInit), .expect_id = "qH1gXoq71RY" },
     .{ .name = "pthread_mutexattr_init", .function = trace.wrap("pthread_mutexattr_init", &pthread_mutexattr_init), .expect_id = "dQHWEsJtoE4" },
     .{ .name = "scePthreadMutexattrDestroy", .function = trace.wrap("scePthreadMutexattrDestroy", &scePthreadMutexattrDestroy), .expect_id = "smWEktiyyG0" },
     .{ .name = "pthread_mutexattr_destroy", .function = trace.wrap("pthread_mutexattr_destroy", &pthread_mutexattr_destroy), .expect_id = "HF7lK46xzjY" },
