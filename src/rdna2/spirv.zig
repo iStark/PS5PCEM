@@ -11848,9 +11848,9 @@ const Builder = struct {
             else => {},
         }
         switch (inst.opcode) {
-            // Wave scheduling priority is a hardware hint. Vulkan schedules
-            // the host waves; no guest register, flag or memory is modified.
-            .s_setprio => {},
+            // Host scheduling handles wave priority and memory clauses. The
+            // memory instructions following S_CLAUSE still lower individually.
+            .s_setprio, .s_clause => {},
             .s_nop,
             .s_waitcnt,
             .s_waitcnt_depctr,
@@ -14925,6 +14925,41 @@ test "instruction prefetch is a translation no-op" {
     defer module.deinit(std.testing.allocator);
 
     try std.testing.expect(containsOpcode(module.words, 253)); // OpReturn
+}
+
+test "S_CLAUSE preserves each buffer load in SPIR-V" {
+    const decoder = @import("decoder.zig");
+    const allocator = std.testing.allocator;
+    var code = [_]u32{
+        0, // S_CLAUSE with a varying clause length
+        0xe030_0000, 0x8001_0000, // buffer_load_dword v0, s[4:7], offset:0
+        0xe030_0004, 0x8001_0100, // buffer_load_dword v1, s[4:7], offset:4
+        0xe030_0008, 0x8001_0200, // buffer_load_dword v2, s[4:7], offset:8
+        0xe030_000c, 0x8001_0300, // buffer_load_dword v3, s[4:7], offset:12
+        0xbf81_0000, // s_endpgm
+    };
+    const options = Options{
+        .stage = .compute,
+        .storage_buffers = &.{.{ .resource_sgpr = 4, .descriptor_index = 0 }},
+    };
+    var plain = try decoder.decodeProgram(allocator, code[1..]);
+    defer plain.deinit(allocator);
+    var expected = try translate(allocator, &plain, options);
+    defer expected.deinit(allocator);
+    try std.testing.expect(countOpcode(expected.words, 61) >= 4); // OpLoad
+
+    for ([_]u32{ 0xbfa1_0001, 0xbfa1_0002, 0xbfa1_0003 }) |word| {
+        code[0] = word;
+        var program = try decoder.decodeProgram(allocator, &code);
+        defer program.deinit(allocator);
+        const clause = program.instructions.items[0];
+        try std.testing.expectEqual(.s_clause, clause.opcode);
+        try std.testing.expectEqual(1, clause.src_count);
+        try std.testing.expectEqual(word & 0xffff, clause.src0.value);
+        var module = try translate(allocator, &program, options);
+        defer module.deinit(allocator);
+        try std.testing.expectEqualSlices(u32, expected.words, module.words);
+    }
 }
 
 test "trap waitcnt-depctr and packed f16 add lower" {

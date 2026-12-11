@@ -229,6 +229,7 @@ fn classify(inst: instruction.Instruction) struct { Operation, ValueType } {
     return switch (inst.opcode) {
         .s_nop,
         .s_inst_prefetch,
+        .s_clause,
         .s_cbranch_cdbgsys,
         .s_cbranch_cdbguser,
         .s_cbranch_cdbgsys_or_user,

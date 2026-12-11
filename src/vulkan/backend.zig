@@ -43152,7 +43152,7 @@ fn scalarPrefixEnd(analysis: *const gpu.ShaderAnalysis) u32 {
         switch (inst.family) {
             .sop1, .sop2, .sopk, .smem => end = inst.pc + inst.word_count * 4,
             .sopp => switch (inst.opcode) {
-                .s_nop, .s_waitcnt, .s_barrier, .s_sleep, .s_setprio, .s_sendmsg, .s_ttrace_data, .s_cbranch_cdbgsys, .s_cbranch_cdbguser, .s_cbranch_cdbgsys_or_user, .s_cbranch_cdbgsys_and_user, .s_inst_prefetch => {
+                .s_nop, .s_waitcnt, .s_barrier, .s_sleep, .s_setprio, .s_sendmsg, .s_ttrace_data, .s_cbranch_cdbgsys, .s_cbranch_cdbguser, .s_cbranch_cdbgsys_or_user, .s_cbranch_cdbgsys_and_user, .s_inst_prefetch, .s_clause => {
                     end = inst.pc + inst.word_count * 4;
                 },
                 else => break,

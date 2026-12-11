@@ -158,7 +158,7 @@ const sopp_table = buildTable(128, &.{
     .{ 0x17, .s_cbranch_cdbgsys },         .{ 0x18, .s_cbranch_cdbguser },
     .{ 0x19, .s_cbranch_cdbgsys_or_user }, .{ 0x1a, .s_cbranch_cdbgsys_and_user },
     .{ 0x1f, .s_code_end },                .{ 0x20, .s_inst_prefetch },
-    .{ 0x23, .s_waitcnt_depctr },
+    .{ 0x21, .s_clause },                  .{ 0x23, .s_waitcnt_depctr },
 });
 
 comptime {
@@ -396,7 +396,7 @@ pub fn decodeSopp(pc: u32, code: []const u32, word_index: u32) Error!Instruction
     // For some SOPP instructions the immediate field is an operand; for the
     // rest (branches) it is an offset, printed as a target instead of a source.
     inst.src_count = switch (inst.opcode) {
-        .s_nop, .s_waitcnt, .s_sleep, .s_setprio, .s_sendmsg, .s_ttrace_data, .s_inst_prefetch => 1,
+        .s_nop, .s_waitcnt, .s_sleep, .s_setprio, .s_sendmsg, .s_ttrace_data, .s_inst_prefetch, .s_clause => 1,
         else => 0,
     };
 

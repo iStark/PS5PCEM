@@ -1297,6 +1297,7 @@ pub const Renderer = struct {
                 .s_nop,
                 .s_waitcnt,
                 .s_inst_prefetch,
+                .s_clause,
                 .s_bfe_u32,
                 .s_and_b32,
                 .s_lshl_b32,

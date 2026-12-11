@@ -236,6 +236,7 @@ pub const Opcode = enum {
     s_cbranch_cdbgsys_and_user,
     s_waitcnt_depctr,
     s_inst_prefetch,
+    s_clause,
 
     // SMEM
     s_load_dword,

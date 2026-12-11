@@ -804,7 +804,7 @@ pub fn proveUniformBranchesWithPlan(
                     .s_not_b32,
                     .s_wqm_b32,
                     => executeScalar(&local, bindings.program_address, inst, &scc),
-                    .s_nop, .s_waitcnt, .s_inst_prefetch, .s_setprio, .s_branch, .s_endpgm, .s_code_end => {},
+                    .s_nop, .s_waitcnt, .s_inst_prefetch, .s_clause, .s_setprio, .s_branch, .s_endpgm, .s_code_end => {},
                     .s_cbranch_scc0, .s_cbranch_scc1 => if (scc) |value| {
                         decisions[block.index] = value == (inst.opcode == .s_cbranch_scc1);
                     },
@@ -1299,7 +1299,7 @@ fn evaluateLinearResources(
                 result.stop_reason = .end_program;
                 return;
             },
-            .s_nop, .s_waitcnt, .s_barrier, .s_sleep, .s_sendmsg, .s_ttrace_data, .s_inst_prefetch => {},
+            .s_nop, .s_waitcnt, .s_barrier, .s_sleep, .s_sendmsg, .s_ttrace_data, .s_inst_prefetch, .s_clause => {},
             else => if (scalarWalkVisitsRef(inst)) executeScalar(result, bindings.program_address, inst, &scc),
         }
     }
@@ -1734,7 +1734,7 @@ fn evaluateInto(
                 result.stop_reason = .branch;
                 return;
             },
-            .s_nop, .s_waitcnt, .s_barrier, .s_sleep, .s_sendmsg, .s_ttrace_data, .s_inst_prefetch => {},
+            .s_nop, .s_waitcnt, .s_barrier, .s_sleep, .s_sendmsg, .s_ttrace_data, .s_inst_prefetch, .s_clause => {},
             .v_writelane_b32 => lane_spills.store(result, inst.*),
             .v_readlane_b32 => lane_spills.restore(result, inst.*),
             // Ordinary vector operations cannot change the scalar state.

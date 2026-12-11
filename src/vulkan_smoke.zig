@@ -5928,6 +5928,7 @@ fn runDepth32StorageProbe(allocator: std.mem.Allocator, format: u32) !void {
     _ = renderer.dcbBackend(guest.interface());
     const load = [_]u32{
         vop1(1, 0, 128), vop1(1, 1, 128),
+        0xbfa1_0001, // s_clause 1: issue both image loads in a clause
         0xf000_0108, 0x0000_0200, // image_load depth v2, T#s0
         0xf000_0108, 0x0002_0300, // image_load stencil v3, T#s8
         0xe074_0000, 0x8004_0200, // buffer_store_dwordx2 v2:v3, V#s16
@@ -14560,6 +14561,7 @@ fn runGraphicsDescriptorReuseProbe(allocator: std.mem.Allocator) !void {
             vop1(1, 2, 128), if (array_first) 0xf09c_0f28 else 0xf09c_0f08,
             0x0040_0400,
             0xf40c_0006, (125 << 25) | 32, // same SGPRs, different 2D image
+            0xbfa1_0001, // s_clause 1: both gathers use the new descriptor
             0xf11c_0408, 0x0040_0800, // gather blue into v8:v11
             0xf11c_0408,      0x0040_0c00, // same descriptor, another instruction
             vop1(1, 15, 242), 0xf800_080f,

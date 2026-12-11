@@ -177,7 +177,7 @@ pub fn analyze(instructions: []const rdna2.Instruction, system: resources.Comput
         for (instructions, 0..) |inst, position| {
             switch (inst.opcode) {
                 .s_endpgm => if (position != instructions.len - 1) return null,
-                .s_nop, .s_inst_prefetch, .s_waitcnt => {},
+                .s_nop, .s_inst_prefetch, .s_clause, .s_waitcnt => {},
                 .s_load_dword,
                 .s_load_dwordx2,
                 .s_load_dwordx4,

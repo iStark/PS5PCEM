@@ -273,7 +273,7 @@ pub const Plan = struct {
 fn inertScalarStep(inst: *const rdna2.Instruction) bool {
     if (inst.family != .sopp) return false;
     return switch (inst.opcode) {
-        .s_nop, .s_waitcnt, .s_barrier, .s_sleep, .s_sendmsg, .s_ttrace_data, .s_inst_prefetch => true,
+        .s_nop, .s_waitcnt, .s_barrier, .s_sleep, .s_sendmsg, .s_ttrace_data, .s_inst_prefetch, .s_clause => true,
         else => false,
     };
 }
@@ -906,7 +906,7 @@ test "inert scalar steps preserve counted loops memory reads and dense budget ac
     try std.testing.expectEqual(old.stop_reason, fresh.stop_reason);
     try std.testing.expectEqual(old.stop_pc, fresh.stop_pc);
     try std.testing.expectEqual(@as(u32, 3), after[0][2].value);
-    for ([_]rdna2.Opcode{ .s_nop, .s_waitcnt, .s_barrier, .s_sleep, .s_sendmsg, .s_ttrace_data, .s_inst_prefetch }) |opcode| {
+    for ([_]rdna2.Opcode{ .s_nop, .s_waitcnt, .s_barrier, .s_sleep, .s_sendmsg, .s_ttrace_data, .s_inst_prefetch, .s_clause }) |opcode| {
         try std.testing.expect(inertScalarStep(&.{ .family = .sopp, .opcode = opcode }));
         try std.testing.expect(!inertScalarStep(&.{ .family = .unknown, .opcode = opcode }));
     }
