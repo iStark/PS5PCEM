@@ -646,6 +646,9 @@ pub fn build(b: *std.Build) void {
         }),
     });
     if (target.result.os.tag == .windows) {
+        // Debug keeps temporary Renderer values on the stack during Vulkan
+        // initialization, exceeding the default 16 MiB before the first flip.
+        if (optimize == .Debug) game_run.stack_size = 128 * 1024 * 1024;
         // Native guest code requires the complete 64 GiB..1008 GiB PS5 user
         // window. High-entropy ASLR occasionally placed game-run itself in
         // that range and split it so Unreal could not reserve its 512 GiB

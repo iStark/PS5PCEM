@@ -1760,14 +1760,11 @@ fn videoOutDeleteFlipEvent(equeue: i64, handle: i32) callconv(abi.guest) i32 {
 }
 
 fn videoOutIsFlipPending(handle: i32) callconv(abi.guest) i32 {
-    return if (validVideoHandle(handle)) 0 else video_out_error_invalid_handle;
+    const current = video_out.status(handle) orelse return video_out_error_invalid_handle;
+    return @intFromBool(current.flip_pending_count > 0);
 }
 
-/// A flip submitted to complete when the GPU finishes the frame.
-///
-/// The live backend drains prior queue work before presenting it. Unlike the
-/// ordinary CPU flip, this entry point does not add display pacing because its
-/// caller expects GPU end-of-pipe ordering to provide that boundary.
+/// The driver appends the label release to the command stream after this call.
 fn videoOutSubmitEopFlip(
     handle: i32,
     index: i32,
@@ -1776,23 +1773,12 @@ fn videoOutSubmitEopFlip(
     _: u64,
 ) callconv(abi.guest) i32 {
     if (!validVideoHandle(handle)) return video_out_error_invalid_handle;
-    if (video_out.resolve(@intCast(handle), index) == null) return video_out_error_invalid_index;
-
-    // Reported rather than discarded. A flip that is not accepted publishes no
-    // completion, and a title that was told the flip was accepted waits for
-    // that completion for as long as it runs — with nothing anywhere saying
-    // which call was the one that did not happen. Answering truthfully turns a
-    // silent stall into a failure at the call responsible for it.
-    const flip_arg: i64 = @bitCast(argument);
-    video_out.noteFlipSubmit(flip_arg, kernel_runtime.processTimeCounter());
-    const flip: gpu.state.Flip = .{
+    video_out.queueEopFlip(.{
         .video_out_handle = @intCast(handle),
         .display_buffer_index = index,
         .mode = mode,
-        .argument = flip_arg,
-    };
-    agc_submit.paceCappedFlip(flip);
-    if (!agc_submit.presentFlip(flip)) return video_out_error_invalid_index;
+        .argument = @bitCast(argument),
+    }, kernel_runtime.processTimeCounter()) catch |err| return videoOutError(err);
     return errno.ok;
 }
 
@@ -5902,6 +5888,53 @@ test "bootstrap AGC patches native indirect register packets" {
         graphics_error_invalid_packet,
         agcSetShRegIndirectPatchAddRegisters(@intFromPtr(cx_command), 1),
     );
+}
+
+test "VideoOut EOP flip waits for its own AGC label and retires once" {
+    agc_submit.reset();
+    video_out.reset();
+    defer agc_submit.reset();
+    defer video_out.reset();
+    try std.testing.expect(video_out.open(0));
+    var pixels: [2]u32 = @splat(0);
+    const buffers = [_]video_out.Buffer{
+        .{ .data = &pixels[0], .metadata = null, .reserved = .{ null, null } },
+        .{ .data = &pixels[1], .metadata = null, .reserved = .{ null, null } },
+    };
+    try video_out.registerBuffers(0, 0, &buffers, .{ .width = 1, .height = 1 }, 0);
+    const base = video_out.labelAddress(1).?;
+    const label = base + @sizeOf(u64);
+    try std.testing.expectEqual(video_out_error_invalid_index, videoOutSubmitEopFlip(1, 2, 1, 99, 0));
+    try std.testing.expectEqual(errno.ok, videoOutSubmitEopFlip(1, 1, 1, 123, 0));
+    try std.testing.expectEqual(video_out_error_slot_occupied, videoOutSubmitEopFlip(1, 1, 1, 456, 0));
+    try std.testing.expectEqual(@as(i32, 1), videoOutIsFlipPending(1));
+    try std.testing.expectEqual(@as(u64, 0), video_out.status(1).?.count);
+    try std.testing.expectEqual(@as(?i64, null), video_out.lastFlipArgument());
+
+    // The native driver writes a 64-bit one with an interrupt. A different
+    // slot and an ordinary write to this slot must both leave the flip queued.
+    const unrelated = [_]u32{
+        0xc006_4900, 0x620_0504, 0x4201_0000, @truncate(base),  @truncate(base >> 32),  1, 0, 0,
+        0xc006_4900, 0x620_0504, 0x4001_0000, @truncate(label), @truncate(label >> 32), 1, 0, 0,
+    };
+    try std.testing.expect(agc_submit.submitDeviceStream(&unrelated).completed);
+    try std.testing.expectEqual(@as(u64, 0), video_out.status(1).?.count);
+    try std.testing.expectEqual(@as(i32, 1), video_out.status(1).?.flip_pending_count);
+    const release = [_]u32{ 0xc006_4900, 0x620_0504, 0x4201_0000, @truncate(label), @truncate(label >> 32), 1, 0, 0 };
+    try std.testing.expect(agc_submit.submitDeviceStream(&release).completed);
+    try std.testing.expectEqual(@as(i32, 0), videoOutIsFlipPending(1));
+    try std.testing.expectEqual(@as(i32, 1), video_out.status(1).?.current_buffer);
+    try std.testing.expectEqual(@as(?i64, 123), video_out.lastFlipArgument());
+    try std.testing.expect(agc_submit.submitDeviceStream(&release).completed);
+    try std.testing.expectEqual(@as(u64, 1), video_out.status(1).?.count);
+
+    // A replacement registration must not inherit the previous request.
+    try std.testing.expectEqual(errno.ok, videoOutSubmitEopFlip(1, 1, 1, 789, 0));
+    try video_out.unregisterBuffers(0);
+    try video_out.registerBuffers(0, 0, &buffers, .{ .width = 1, .height = 1 }, 0);
+    try std.testing.expectEqual(@as(i32, 0), videoOutIsFlipPending(1));
+    try std.testing.expect(agc_submit.submitDeviceStream(&release).completed);
+    try std.testing.expectEqual(@as(u64, 1), video_out.status(1).?.count);
 }
 
 test "bootstrap AGC emits a backend-visible flip packet" {

@@ -88,6 +88,7 @@ const BufferSlot = struct {
     set_index: i32 = -1,
     data_address: u64 = 0,
     metadata_address: u64 = 0,
+    pending_eop: ?gpu.state.Flip = null,
 };
 
 const Lock = struct {
@@ -479,7 +480,34 @@ pub fn resolveFlip(flip: gpu.state.Flip) ?Registration {
     return resolve(flip.video_out_handle, flip.display_buffer_index);
 }
 
-pub fn completeFlip(flip: gpu.state.Flip) bool {
+/// The native AGC driver reserves the flip before it submits the DCB that
+/// finishes drawing the buffer. Its RELEASE_MEM identifies the slot by label.
+pub fn queueEopFlip(flip: gpu.state.Flip, process_time_counter: u64) RegisterError!void {
+    lock.lock();
+    defer lock.unlock();
+    const index = flip.display_buffer_index;
+    if (!opened or flip.video_out_handle != primary_handle or index < 0 or index >= maximum_buffers)
+        return error.InvalidIndex;
+    const slot = &buffers[@intCast(index)];
+    if (!slot.occupied) return error.InvalidIndex;
+    if (slot.pending_eop != null) return error.SlotOccupied;
+    slot.pending_eop = flip;
+    flip_status.submit_process_time_counter = process_time_counter;
+}
+
+pub fn pendingEopFlip(release: gpu.state.ReleaseMem) ?gpu.state.Flip {
+    if (release.destination > 1 or release.data_selection != 2 or release.data != 1 or
+        release.interrupt != 2) return null;
+    const range = labelByteRange(release.address, @sizeOf(u64)) orelse return null;
+    if (range.start % @sizeOf(u64) != 0) return null;
+    lock.lock();
+    defer lock.unlock();
+    return buffers[range.start / @sizeOf(u64)].pending_eop;
+}
+
+pub const FlipSource = enum { direct, eop };
+
+pub fn completeFlip(flip: gpu.state.Flip, source: FlipSource) bool {
     lock.lock();
     defer lock.unlock();
     if (flip.video_out_handle != primary_handle or !opened or
@@ -488,13 +516,17 @@ pub fn completeFlip(flip: gpu.state.Flip) bool {
     {
         return false;
     }
+    if (source == .eop) {
+        if (flip.display_buffer_index < 0) return false;
+        const slot = &buffers[@intCast(flip.display_buffer_index)];
+        if (!std.meta.eql(slot.pending_eop orelse return false, flip)) return false;
+        slot.pending_eop = null;
+    } else if (flip_status.flip_pending_count > 0) {
+        flip_status.flip_pending_count -= 1;
+    }
     flip_status.count += 1;
     flip_status.flip_argument = flip.argument;
     flip_status.current_buffer = flip.display_buffer_index;
-    flip_status.flip_pending_count = if (flip_status.flip_pending_count > 0)
-        flip_status.flip_pending_count - 1
-    else
-        0;
     last_flip_argument = flip.argument;
     has_last_flip_argument = true;
     // process_time / process_time_counter filled at GetFlipStatus time so they
@@ -553,7 +585,11 @@ pub fn status(handle: i32) ?FlipStatus {
     lock.lock();
     defer lock.unlock();
     if (handle != primary_handle or !opened) return null;
-    return flip_status;
+    var current = flip_status;
+    for (&buffers) |*slot| {
+        if (slot.pending_eop != null) current.flip_pending_count += 1;
+    }
+    return current;
 }
 
 test "copyRegisteredAddresses lists occupied slots in order" {
@@ -591,7 +627,7 @@ test "registered buffers resolve through a completed SetFlip" {
     const registration = resolveFlip(flip).?;
     try std.testing.expectEqual(@as(u64, @intFromPtr(&pixels)), registration.data_address);
     try std.testing.expectEqual(@as(u32, 4), registration.attribute.width);
-    try std.testing.expect(completeFlip(flip));
+    try std.testing.expect(completeFlip(flip, .direct));
     try std.testing.expectEqual(@as(u64, 1), status(primary_handle).?.count);
     try std.testing.expectEqual(@as(i64, 77), status(primary_handle).?.flip_argument);
 }
@@ -650,7 +686,7 @@ test "VideoOut labels advance with flip generation" {
         .display_buffer_index = 3,
         .mode = 1,
         .argument = 0,
-    }));
+    }, .direct));
     var label3: [8]u8 = undefined;
     try std.testing.expect(readLabelMemory(address + 3 * @sizeOf(u64), &label3));
     try std.testing.expectEqual(@as(u64, 1), std.mem.readInt(u64, &label3, .little));
@@ -660,7 +696,7 @@ test "VideoOut labels advance with flip generation" {
         .display_buffer_index = 4,
         .mode = 1,
         .argument = 0,
-    }));
+    }, .direct));
     try std.testing.expect(readLabelMemory(address + 3 * @sizeOf(u64), &label3));
     // Previous buffer keeps the latest generation (not zeroed).
     try std.testing.expectEqual(@as(u64, 2), std.mem.readInt(u64, &label3, .little));

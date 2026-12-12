@@ -2103,6 +2103,17 @@ fn publishRetirement(value: gpu.state.ReleaseMem, captured_issued: ?u64) void {
 }
 
 fn backendRelease(context: ?*anyopaque, value: gpu.state.ReleaseMem) bool {
+    const flip = video_out.pendingEopFlip(value);
+    if (!submitRelease(context, value)) return false;
+    const pending = flip orelse return true;
+    // A renderer may queue the label. Retire it here, outside the renderer's
+    // release callback, before presenting and publishing the flip generation.
+    if (!drainBackendReleases()) return false;
+    paceCappedFlip(pending);
+    return finishFlip(pending, .eop);
+}
+
+fn submitRelease(context: ?*anyopaque, value: gpu.state.ReleaseMem) bool {
     // The scheduler retains this opaque queue-owner tag with the submission.
     // Graphics uses ident zero; named compute queues use SubmitAcb's owner.
     const event_id: u32 = @intCast(@intFromPtr(context));
@@ -2332,10 +2343,10 @@ pub fn paceCappedFlip(value: gpu.state.Flip) void {
 /// A flip packet in the GPU command stream.
 fn backendFlip(_: ?*anyopaque, value: gpu.state.Flip) bool {
     paceCappedFlip(value);
-    return finishFlip(value);
+    return finishFlip(value, .direct);
 }
 
-fn finishFlip(value: gpu.state.Flip) bool {
+fn finishFlip(value: gpu.state.Flip, source: video_out.FlipSource) bool {
     const accepted = if (value.display_buffer_index == -1)
         true
     else if (installed_backend) |backend|
@@ -2344,7 +2355,7 @@ fn finishFlip(value: gpu.state.Flip) bool {
         true;
     if (!accepted) return false;
     reportPendingBuilderArenasAtFlip();
-    if (!video_out.completeFlip(value)) return false;
+    if (!video_out.completeFlip(value, source)) return false;
     _ = event_queue.triggerVideoOutFlip(value.argument);
     // Titles that wait on vblank edges (or poll GetVblankStatus) need refresh
     // progress even when only flips are submitted.
@@ -2513,14 +2524,12 @@ pub fn attachBackend(backend: ?gpu.DcbBackend) void {
     if (backend == null) submission_scheduler.command_pool.deinit();
 }
 
-/// Presents a CPU/EOP VideoOut request through the same ordered backend used by
-/// a PM4 `SetFlip` packet.
-/// A flip that its caller paces outside the execution lock: SubmitFlip after
-/// presenting, EOP flips and recovered DCB flips before.
+/// CPU requests and recovered DCB flips are paced by the caller outside the
+/// execution lock. Stream-ordered flips already hold that lock.
 pub fn presentFlip(flip: gpu.state.Flip) bool {
     execution_lock.lock();
     defer execution_lock.unlock();
-    return finishFlip(flip);
+    return finishFlip(flip, .direct);
 }
 
 /// Clears retained queue/register state between process runtimes.
@@ -6111,6 +6120,51 @@ test "submission entry points accept what they cannot yet carry out" {
     // nothing because there is no frame described anywhere to lose.
     try testing.expectEqual(errno.KernelError.einval.raw(), submitMultiDcbs(null, null, 2));
     try testing.expectEqual(errno.KernelError.einval.raw(), submitMultiAcbs(0, null, null, 2));
+}
+
+test "EOP flip drains the queued label before presentation and keeps other slots pending" {
+    const Probe = struct {
+        fn flip(raw: ?*anyopaque, value: gpu.state.Flip) bool {
+            const audit: *TicketAudit = @ptrCast(@alignCast(raw.?));
+            const current = video_out.status(1).?;
+            return audit.notes.items.len == 0 and current.count == 0 and
+                current.flip_pending_count == 2 and value.argument == 42;
+        }
+    };
+    reset();
+    video_out.reset();
+    defer reset();
+    defer video_out.reset();
+    try testing.expect(video_out.open(0));
+    var pixels: [2]u32 = @splat(0);
+    const buffers = [_]video_out.Buffer{
+        .{ .data = &pixels[0], .metadata = null, .reserved = .{ null, null } },
+        .{ .data = &pixels[1], .metadata = null, .reserved = .{ null, null } },
+    };
+    try video_out.registerBuffers(0, 0, &buffers, .{ .width = 1, .height = 1 }, 0);
+    var audit = TicketAudit{};
+    defer audit.notes.deinit(testing.allocator);
+    var vtable = TicketAudit.vtable;
+    vtable.flip = Probe.flip;
+    attachBackend(.{ .context = &audit, .vtable = &vtable });
+    defer attachBackend(null);
+
+    try video_out.queueEopFlip(.{ .video_out_handle = 1, .display_buffer_index = 0, .mode = 1, .argument = 41 }, 10);
+    try video_out.queueEopFlip(.{ .video_out_handle = 1, .display_buffer_index = 1, .mode = 1, .argument = 42 }, 11);
+    var release = std.mem.zeroes(gpu.state.ReleaseMem);
+    release.address = video_out.labelAddress(1).? + @sizeOf(u64);
+    release.data_selection = 2;
+    release.data = 1;
+    release.interrupt = 2;
+    try testing.expect(backendRelease(null, release));
+    try testing.expectEqual(@as(usize, 0), deferred_release_note_count);
+    const current = video_out.status(1).?;
+    try testing.expectEqual(@as(u64, 1), current.count);
+    try testing.expectEqual(@as(i64, 42), current.flip_argument);
+    try testing.expectEqual(@as(i32, 1), current.flip_pending_count);
+    try testing.expectEqual(@as(?gpu.state.Flip, null), video_out.pendingEopFlip(release));
+    release.address -= @sizeOf(u64);
+    try testing.expectEqual(@as(i64, 41), video_out.pendingEopFlip(release).?.argument);
 }
 
 test "an installed renderer receives CPU VideoOut flips before completion" {
