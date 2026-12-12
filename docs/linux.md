@@ -1,6 +1,6 @@
 # Linux packages
 
-PS5PCEM 0.3.6 includes a native x86-64 runner, GTK 3 launcher and PKG/ZAR extractor.
+PS5PCEM 0.3.7 includes a native x86-64 runner, GTK 3 launcher and PKG/ZAR/FFPFSC extractor.
 Both launchers offer twelve languages and 30/60/120 FPS limits. Linux uses
 Vulkan; the experimental DirectX 12 backend and Sony motion input are Windows-only.
 The Linux port is experimental; Windows game results are not Linux compatibility
@@ -23,14 +23,14 @@ through your distribution first. It can run without FUSE using
 
 ```sh
 # Debian / Ubuntu
-sudo apt install ./PS5PCEM-0.3.6-linux-x64.deb
+sudo apt install ./PS5PCEM-0.3.7-linux-x64.deb
 # Fedora
-sudo dnf install ./PS5PCEM-0.3.6-linux-x64.rpm
+sudo dnf install ./PS5PCEM-0.3.7-linux-x64.rpm
 # Arch Linux (the .pacman file is a standard zstd-compressed package)
-sudo pacman -U ./PS5PCEM-0.3.6-linux-x64.pacman
+sudo pacman -U ./PS5PCEM-0.3.7-linux-x64.pacman
 # AppImage
-chmod +x PS5PCEM-0.3.6-linux-x64.AppImage
-./PS5PCEM-0.3.6-linux-x64.AppImage
+chmod +x PS5PCEM-0.3.7-linux-x64.AppImage
+./PS5PCEM-0.3.7-linux-x64.AppImage
 ```
 
 Installed packages add PS5PCEM to the desktop applications menu. The `ps5pcem`,
@@ -47,8 +47,11 @@ without opening a window.
 
 ## Current limits
 
-Keyboard input, X11 Vulkan presentation, native guest threads/fibers and
-PulseAudio output are implemented. Native Sony HID/XInput controller input,
+Generic gamepads use evdev. The logged-in user needs read access to the
+controller's event device. The emulator reads held controls on connection
+and resynchronizes after dropped events. Keyboard input, X11 Vulkan
+presentation, native guest threads/fibers and PulseAudio output are
+implemented. Native Sony HID/XInput controller input,
 rumble and LightBar remain Windows features. Windows Media Foundation video
 decoding has no equivalent Linux backend yet. Wayland requires XWayland;
 there is no native Wayland presentation backend. The earlier Linux bring-up
@@ -61,7 +64,7 @@ Use Zig 0.16.0:
 
 ```sh
 zig build build-game-run build-launcher build-pkgextractor \
-  -Dtarget=x86_64-linux-gnu.2.31 -Doptimize=ReleaseFast
+  -Dtarget=x86_64-linux-gnu.2.31 -Dcpu=x86_64_v3 -Doptimize=ReleaseFast
 scripts/package-linux.sh zig-out/bin dist /path/to/appimagetool-x86_64.AppImage
 ```
 

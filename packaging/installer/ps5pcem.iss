@@ -1,8 +1,8 @@
 #ifndef MyAppVersion
-  #define MyAppVersion "0.3.6"
+  #define MyAppVersion "0.3.7"
 #endif
 #ifndef MyNumericVersion
-  #define MyNumericVersion "0.3.6.0"
+  #define MyNumericVersion "0.3.7.0"
 #endif
 #ifndef SourceDir
   #define SourceDir "."

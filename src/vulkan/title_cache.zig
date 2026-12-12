@@ -63,7 +63,7 @@ pub const Index = struct {
 
     pub fn save(self: *const Index, dir: Dir, io: std.Io, stat: Dir.Stat) !void {
         const header = stamp(stat);
-        var file = try dir.createFileAtomic(io, index_path, .{});
+        var file = try dir.createFileAtomic(io, index_path, .{ .replace = true });
         defer file.deinit(io);
         try file.file.writePositionalAll(io, &header, 0);
         try file.file.writePositionalAll(io, &self.bits, header.len);
@@ -127,6 +127,9 @@ test "library credits a title only for the matching driver snapshot or a compute
     const loaded = Index.load(dir, io, stat);
     try std.testing.expect(loaded.contains("PPSA08832") and loaded.contains("PPSA99999"));
     try std.testing.expect(!loaded.contains("PPSA08833") and !loaded.contains("PPSA../.."));
+    index.add("PPSA08833");
+    try index.save(dir, io, stat);
+    try std.testing.expect(Index.load(dir, io, stat).contains("PPSA08833"));
     try dir.writeFile(io, .{ .sub_path = driver_path, .data = "y" ** 80 });
     try std.testing.expect(!Index.load(dir, io, try dir.statFile(io, driver_path, .{})).contains("PPSA08832"));
     const folder = "out/shader-cache/PPSA08832/compute-v1/000010de-00002482-603091e4ca7c7d15ef670dc3bf805afd";

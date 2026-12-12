@@ -6,12 +6,12 @@ Development captures and the furthest repeatable point reached in each observed
 title. What the emulator can do subsystem by subsystem is listed separately in
 [Implementation status](implementation-status.md).
 
-**Release 0.3.6:** adds the experimental Windows DirectX 12 backend, PKG/ZAR
-extraction in both launchers, twelve languages, FPS limits and motion input,
-plus Vulkan graphics/performance and save fixes. See the
-[complete changes since 0.3.5](release-notes/v0.3.6.md) and
-[release checks](development/release-0.3.6-validation.md). Dated FPS results
-retain their original scene, API and build scope; packaging is not a new benchmark.
+**Release 0.3.7** adds FFPFSC extraction, per-game Vulkan cache indicators
+and Linux evdev gamepad support. It improves Raiden IV rendering performance,
+Vulkan image handling and the experimental Windows DirectX 12 backend.
+See the [changes since 0.3.6](release-notes/v0.3.7.md) and
+[release checks](development/release-0.3.7-validation.md). Dated FPS results
+apply to the scene, API and build tested.
 
 ## Compatibility and progress
 
