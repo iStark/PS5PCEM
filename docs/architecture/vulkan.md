@@ -62,6 +62,17 @@ The Vulkan-driver cache is persisted as
 `vulkan_pipeline_cache.bin` between runs, with a 4 GiB size limit. Invalid,
 unreadable, or oversized data falls back to an empty driver cache, so it can only affect
 startup compilation time, never correctness.
+
+Raiden IV (PPSA08832) uses its own driver file under
+`out/shader-cache/PPSA08832/` so periodic snapshots avoid serializing a
+large shared cache during gameplay. Other games keep the shared file.
+After a successful shared save, `vulkan_pipeline_titles.bin` records which
+PPSA titles contributed to that snapshot. Its file identity, length and
+modification time must still match. The launcher checks this index, the
+private driver file or saved compute modules for the visible games on
+activation. A green check indicates cache data on disk. A gray dash means
+no per-game data was detected, including older shared caches without an index.
+
 Compute dispatches check the device's per-axis and total workgroup limits.
 An oversized axis is reshaped without changing the number or linear order of
 invocations; SPIR-V reconstructs the guest X/Y/Z coordinates before seeding
@@ -260,6 +271,16 @@ through all three probe variants, relocates the table between draws and
 checks both the last valid record and an unmapped negative index. This
 validates table access; character geometry and hair still require native
 scene validation.
+
+The Raiden IV Vulkan profile can reuse prepared draws across changes to
+the interleaved vertex table. [The replay plan](../../src/vulkan/vertex_stream.zig)
+recognizes two shader pairs by code hash and verifies their four descriptor
+loads and storage bindings. Each replay checks the current indices, table
+entries, resource reads and tracking epoch. It copies the overlapping vertex
+ranges from one read into four aligned views, or reuses a ring snapshot when
+all bytes and offsets match. Unsupported layouts and exhausted ring space
+return to full draw preparation. `PS5_GPU_REUSE_GRAPHICS_RESOURCES=0`
+disables this path along with ordinary draw reuse.
 
 Graphics draws record until a real guest ordering packet, compute/readback
 dependency, or VideoOut flip closes the batch. Each draw binds

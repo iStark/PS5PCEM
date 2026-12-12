@@ -23,6 +23,8 @@ const image_state = @import("image_state.zig");
 const release_clock = @import("release_clock.zig");
 const pipeline_compiler = @import("pipeline_compiler.zig");
 const pipeline_cache_save = @import("pipeline_cache_save.zig");
+const title_cache = @import("title_cache.zig");
+const vertex_stream = @import("vertex_stream.zig");
 const pipeline_warmup = @import("pipeline_warmup.zig");
 const spirv_cache = rdna2.translation_cache;
 const tessellation_spirv = @import("tessellation_spirv.zig");
@@ -390,6 +392,7 @@ pub const Options = struct {
     /// Optional per-title catalog. SPIR-V is warmed into the driver cache,
     /// never dispatched; no device objects are retained by warmup jobs.
     compute_warmup_directory: ?[]const u8 = null,
+    cache_title: []const u8 = "",
     /// Tracks overlapping image caches and selects one canonical writer.
     enable_canonical_image_aliases: bool = false,
     /// Allows multiple Vulkan submissions to remain in flight and retires
@@ -1157,7 +1160,12 @@ const DrawUploadSlice = struct {
     size: vk.DeviceSize,
 };
 
-const TransientSnapshots = @import("transient_snapshots.zig").Cache(DrawUploadSlice, 4096);
+const TransientSnapshots = @import("transient_snapshots.zig").Cache(struct {
+    slice: DrawUploadSlice,
+    // Interleaved copies have four aligned views of one source span.
+    // Ordinary snapshots store a single, byte-for-byte copy.
+    offsets: ?[4]u8 = null,
+}, 4096);
 pub export var reuse_transient_snapshots: bool = true;
 pub export var retain_transient_snapshots: bool = true;
 pub export var transient_snapshot_entries: u32 = 512;
@@ -1814,28 +1822,39 @@ const maximum_cmask_bytes = 4 * 1024 * 1024;
 /// HTILE is one dword per 8x8 region. This cap covers depth arrays far larger
 /// than the current attachment path while rejecting corrupt dimensions.
 const maximum_htile_bytes = 8 * 1024 * 1024;
-/// On-disk driver pipeline cache. Reused across runs so per-title shader
-/// compilation is paid once instead of on every launch.
-const pipeline_cache_path = "vulkan_pipeline_cache.bin";
+/// A large shared driver snapshot can block pipeline creation for seconds
+/// even with a background writer. Keep the small Raiden cache independent.
+fn pipelineCachePath(id: []const u8) []const u8 {
+    if (!title_cache.usesPrivateDriver(id)) return title_cache.driver_path;
+    const parent = std.fs.path.dirname(title_cache.raiden_path).?;
+    var threaded = std.Io.Threaded.init(std.heap.page_allocator, .{});
+    defer threaded.deinit();
+    std.Io.Dir.cwd().createDirPath(threaded.io(), parent) catch return title_cache.driver_path;
+    return title_cache.raiden_path;
+}
 /// Streamed 3D scenes can exceed 2 GiB of driver pipelines. Keep persistence
 /// bounded without dropping every subsequent save once that scene is loaded.
-const maximum_pipeline_cache_bytes = 4 * 1024 * 1024 * 1024;
+const maximum_pipeline_cache_bytes = title_cache.maximum_driver_bytes;
 
 /// Reads the persisted driver pipeline cache, if any. Any failure — missing
 /// file, unreadable file, unreasonable size — returns null; the caller then
 /// creates an empty cache and saves over it later.
-fn loadPipelineCacheBytes(allocator: std.mem.Allocator) ?[]u8 {
+fn loadPipelineCacheBytes(allocator: std.mem.Allocator, path: []const u8, index: *title_cache.Index) ?[]u8 {
     var threaded = std.Io.Threaded.init(allocator, .{});
     defer threaded.deinit();
     const io = threaded.io();
-    const file = std.Io.Dir.cwd().openFile(io, pipeline_cache_path, .{}) catch return null;
+    const file = std.Io.Dir.cwd().openFile(io, path, .{}) catch return null;
     defer file.close(io);
     const size = file.length(io) catch return null;
     if (size == 0 or size > maximum_pipeline_cache_bytes) return null;
     const bytes = allocator.alloc(u8, @intCast(size)) catch return null;
-    errdefer allocator.free(bytes);
-    const read = file.readPositionalAll(io, bytes, 0) catch return null;
-    if (read != bytes.len) return null;
+    if ((file.readPositionalAll(io, bytes, 0) catch 0) != bytes.len) {
+        allocator.free(bytes);
+        return null;
+    }
+    if (std.mem.eql(u8, path, title_cache.driver_path)) {
+        if (file.stat(io)) |stat| index.* = title_cache.Index.load(.cwd(), io, stat) else |_| {}
+    }
     return bytes;
 }
 
@@ -1850,7 +1869,8 @@ fn pipelineCacheSaveSource(self: *Renderer) pipeline_cache_save.Source {
         .generation = self.pipeline_cache_generation.load(.acquire),
         .maximum_bytes = maximum_pipeline_cache_bytes,
         .directory = .cwd(),
-        .path = pipeline_cache_path,
+        .path = self.pipeline_cache_path,
+        .title_index = if (std.mem.eql(u8, self.pipeline_cache_path, title_cache.driver_path)) &self.cache_title_index else null,
     };
 }
 
@@ -3862,6 +3882,11 @@ const FrameProfile = struct {
     graphics_scalar_upload_ns: u64 = 0,
     graphics_record_ns: u64 = 0,
     draw_reuse_hits: u64 = 0,
+    stream_candidates: u64 = 0,
+    stream_captures: u64 = 0,
+    stream_matches: u64 = 0,
+    stream_resolved: u64 = 0,
+    stream_replays: u64 = 0,
     transient_buffer_uploads: u64 = 0,
     transient_buffer_bytes: u64 = 0,
     transient_buffer_reuses: u64 = 0,
@@ -6632,6 +6657,8 @@ pub const Renderer = struct {
     /// Consecutive draws that bind the same shaders and user data skip
     /// scalar walks and buffer staging and record into the open batch.
     draw_reuse_valid: bool = false,
+    stream_capture_base: ?u64 = null,
+    stream_plan: ?vertex_stream.Plan = null,
     draw_reuse_admission: DrawReuseAdmission = .{},
     draw_reuse_input_key: u64 = 0,
     draw_reuse_fetch_bounds: ?DrawFetchBounds = null,
@@ -7157,6 +7184,8 @@ pub const Renderer = struct {
     /// Workers publish new pipelines; the render thread schedules persistence.
     pipeline_cache_generation: std.atomic.Value(u64) = .init(0),
     pipeline_cache_saver: pipeline_cache_save.Saver = .{},
+    cache_title_index: title_cache.Index = .{},
+    pipeline_cache_path: []const u8 = title_cache.driver_path,
     persistent_host_mappings: bool = true,
     persistent_depth_passes: bool = true,
     gpu_feedback_snapshots: bool = true,
@@ -7779,7 +7808,13 @@ pub const Renderer = struct {
         // compiled pipelines seed this one, so the first frames of a title do
         // not pay full driver compilation again. Stale or foreign cache bytes
         // are rejected by the driver; any failure falls back to an empty cache.
-        const cached_bytes = loadPipelineCacheBytes(allocator);
+        var title_index: title_cache.Index = .{};
+        const driver_path = pipelineCachePath(options.cache_title);
+        const cached_bytes = loadPipelineCacheBytes(allocator, driver_path, &title_index);
+        if (cached_bytes) |bytes| {
+            if (bytes.len < 32 or !std.mem.eql(u8, bytes[16..32], &candidate.info.pipeline_cache_uuid))
+                title_index = .{};
+        }
         defer if (cached_bytes) |bytes| allocator.free(bytes);
         const pipeline_cache_info = vk.PipelineCacheCreateInfo{
             .initial_data_size = if (cached_bytes) |bytes| bytes.len else 0,
@@ -7789,6 +7824,7 @@ pub const Renderer = struct {
         if (device_functions.create_pipeline_cache(device, &pipeline_cache_info, null, &driver_pipeline_cache) != vk.success) {
             if (cached_bytes != null) {
                 // Invalid payload (wrong driver/device): start over.
+                title_index = .{};
                 const empty_info = vk.PipelineCacheCreateInfo{};
                 if (device_functions.create_pipeline_cache(device, &empty_info, null, &driver_pipeline_cache) != vk.success) {
                     return Error.PipelineCacheCreationFailed;
@@ -7798,6 +7834,7 @@ pub const Renderer = struct {
             }
         }
         errdefer device_functions.destroy_pipeline_cache(device, driver_pipeline_cache, null);
+        title_index.add(options.cache_title);
 
         var memory_properties: vk.PhysicalDeviceMemoryProperties = undefined;
         instance_functions.get_memory_properties(candidate.physical_device, &memory_properties);
@@ -7844,6 +7881,8 @@ pub const Renderer = struct {
             .descriptor_set = descriptor_set,
             .compute_pipeline_layout = compute_pipeline_layout,
             .driver_pipeline_cache = driver_pipeline_cache,
+            .cache_title_index = title_index,
+            .pipeline_cache_path = driver_path,
             .pipeline_compile_queue = .{ .worker_limit = std.math.clamp(options.pipeline_compiler_workers, 1, pipeline_compiler.Queue.maximum_workers), .adaptation = .{ .enabled = options.adaptive_compiler_workers } },
             .memory_properties = memory_properties,
             .host_import_alignment = host_properties.alignment,
@@ -9376,7 +9415,8 @@ pub const Renderer = struct {
             self.transient_snapshots.?.setEntryLimit(@atomicLoad(u32, &transient_snapshot_entries, .monotonic));
             break :blk self.transient_snapshots;
         } else null;
-        if (snapshots) |cache| if (cache.find(guest_address, bytes[0..size])) |upload| {
+        if (snapshots) |cache| if (cache.find(guest_address, bytes[0..size])) |entry| if (entry.offsets == null) {
+            const upload = entry.slice;
             // Referencing an earlier slice also prevents the current draw from
             // wrapping over it before that draw has been recorded.
             self.draw_upload_batch_uses_ring = true;
@@ -9394,7 +9434,7 @@ pub const Renderer = struct {
         @memcpy(mapping.bytes, bytes[0..size]);
         // Spill storage has a shorter lifetime; only ring slices participate.
         if (snapshots) |cache| if (self.draw_upload_buffer) |ring| {
-            if (upload.buffer == ring.handle) cache.remember(guest_address, bytes[0..size], upload);
+            if (upload.buffer == ring.handle) cache.remember(guest_address, bytes[0..size], .{ .slice = upload });
         };
         self.updateStorageDescriptorRangeKnown(descriptor_index, upload.buffer, upload.offset, size, null);
         // Draw reuse must validate the exact snapshot uploaded, never a later
@@ -25885,6 +25925,7 @@ pub const Renderer = struct {
     fn drawResourceKey(
         vertex_address: u64,
         fragment_address: u64,
+        streaming: bool,
         vertex_bindings: *const gpu.ShaderBindings,
         fragment_bindings: *const gpu.ShaderBindings,
         target_address: u64,
@@ -25897,7 +25938,10 @@ pub const Renderer = struct {
         hasher.update(std.mem.asBytes(&depth_address));
         hasher.update(std.mem.asBytes(&vertex_bindings.scalar_user_data_base));
         hasher.update(std.mem.asBytes(&fragment_bindings.scalar_user_data_base));
-        hasher.update(std.mem.sliceAsBytes(vertex_bindings.user_data[0..vertex_bindings.user_data_count]));
+        if (streaming) {
+            hasher.update(std.mem.sliceAsBytes(vertex_bindings.user_data[0..4]));
+            hasher.update(std.mem.sliceAsBytes(vertex_bindings.user_data[5..8]));
+        } else hasher.update(std.mem.sliceAsBytes(vertex_bindings.user_data[0..vertex_bindings.user_data_count]));
         hasher.update(std.mem.sliceAsBytes(fragment_bindings.user_data[0..fragment_bindings.user_data_count]));
         std.hash.autoHash(&hasher, vertex_bindings.srt_address);
         std.hash.autoHash(&hasher, vertex_bindings.direct_pointers);
@@ -26432,8 +26476,15 @@ pub const Renderer = struct {
         // A declined capture with no replay candidate cannot consume these
         // hashes. Keep the admission decision itself at its original miss
         // point so successful replay still resets the probe schedule.
+        const stream_base = if (self.reuse_graphics_resources and @atomicLoad(bool, &defer_vector_only_smem, .monotonic) and
+            render_state.primitive_type == 6 and vertex_stage == .export_shader and
+            !self.traceCurrentGraphicsFrame() and @atomicLoad(bool, &transient_read_only_buffers, .monotonic) and
+            vertex_stream.verified(vertex_analysis.program.code, fragment_analysis.program.code))
+            vertex_stream.tableAddress(&vertex_bindings)
+        else
+            null;
         const need_reuse_keys = self.reuse_graphics_resources and
-            (self.draw_reuse_valid or !@atomicLoad(bool, &adaptive_draw_reuse_capture, .monotonic) or
+            (stream_base != null or self.draw_reuse_valid or !@atomicLoad(bool, &adaptive_draw_reuse_capture, .monotonic) or
                 self.draw_reuse_admission.wantsCapture());
         const draw_input_key = if (need_reuse_keys)
             drawReuseInputKey(state, pipeline_state, vertex_stage, render_state.primitive_type, vertex_analysis, fragment_analysis)
@@ -26441,19 +26492,25 @@ pub const Renderer = struct {
             0;
         const draw_epoch = if (memory.gpu_tracking_epoch) |query| query(memory.context) else 0;
         const draw_key = if (need_reuse_keys)
-            drawResourceKey(vertex_address, fragment_address, &vertex_bindings, &fragment_bindings, target.descriptor.address, if (depth_plane) |plane| plane.address else 0, extra_colors)
+            drawResourceKey(vertex_address, fragment_address, stream_base != null, &vertex_bindings, &fragment_bindings, target.descriptor.address, if (depth_plane) |plane| plane.address else 0, extra_colors)
         else
             0;
         const reuse_matches = self.reuse_graphics_resources and !self.traceCurrentGraphicsFrame() and self.draw_reuse_valid and self.draw_batch_active and
             drawReuseShapeSafe(vertex_stage, render_state.primitive_type, draw) and
             draw_epoch != 0 and self.draw_reuse_epoch == draw_epoch and self.draw_reuse_input_key == draw_input_key;
-        const exact_reuse = reuse_matches and self.draw_reuse_key == draw_key;
-        const scalar_reuse = reuse_matches and self.draw_reuse_shape_valid and
+        if (stream_base != null) self.frame_profile.stream_candidates += 1;
+        const ordinary = reuse_matches and stream_base == null and self.stream_plan == null;
+        const exact_reuse = ordinary and self.draw_reuse_key == draw_key;
+        const scalar_reuse = ordinary and self.draw_reuse_shape_valid and
             self.draw_reuse_shape_key == drawBindingKey(vertex_address, fragment_address, &vertex_bindings, &fragment_bindings, target.descriptor.address, if (depth_plane) |plane| plane.address else 0, extra_colors, self.draw_reuse_vertex_mask, self.draw_reuse_fragment_mask, draw_epoch);
-        const reuse_memory_matches = (exact_reuse or scalar_reuse) and
+        const mesh = if (reuse_matches and self.draw_reuse_key == draw_key and stream_base != null and self.stream_plan != null)
+            self.resolveStreamMesh(reader, draw, stream_base.?)
+        else
+            null;
+        const reuse_memory_matches = (exact_reuse or scalar_reuse or mesh != null) and
             scalarLoadsMatch(memory, self.draw_reuse_sorted_loads[0..self.draw_reuse_load_count]) and
             self.drawReuseBufferReadsMatch(memory) and
-            self.drawReuseBoundsMatch(reader, draw) and
+            (mesh != null or self.drawReuseBoundsMatch(reader, draw)) and
             self.draw_reuse_valid and self.draw_batch_active and
             (if (memory.gpu_tracking_epoch) |query| query(memory.context) == draw_epoch else false);
         if (exact_reuse and reuse_memory_matches) {
@@ -26480,9 +26537,7 @@ pub const Renderer = struct {
             );
             return;
         }
-        if (scalar_reuse and reuse_memory_matches) {
-            self.draw_reuse_admission.hit();
-            self.frame_profile.draw_reuse_scalar_hits +|= 1;
+        if ((scalar_reuse or mesh != null) and reuse_memory_matches) replay: {
             patchReusedUserDataScalars(self.draw_reuse_vertex_scalars[0..self.draw_reuse_vertex_scalar_count], &vertex_bindings);
             patchReusedUserDataScalars(self.draw_reuse_fragment_scalars[0..self.draw_reuse_fragment_scalar_count], &fragment_bindings);
             var reused_state = self.draw_reuse_pipeline;
@@ -26490,7 +26545,14 @@ pub const Renderer = struct {
             self.preserve_draw_reuse = true;
             defer self.preserve_draw_reuse = false;
             try self.beginFrameDraw();
+            if (mesh) |current| {
+                if (!try self.stageStreamMesh(memory, &current)) break :replay;
+                self.stream_plan.?.patch(&current, self.draw_reuse_vertex_scalars[0..self.draw_reuse_vertex_scalar_count]);
+                self.frame_profile.stream_replays += 1;
+            }
             self.replayDrawDescriptors();
+            self.draw_reuse_admission.hit();
+            self.frame_profile.draw_reuse_scalar_hits +|= 1;
             const reused_vertex = (self.draw_reuse_vertex orelse return Error.MissingGraphicsProgram).view();
             const reused_fragment = (self.draw_reuse_fragment orelse return Error.MissingGraphicsProgram).view();
             try self.drawGraphicsShadersWithModules(
@@ -26516,7 +26578,9 @@ pub const Renderer = struct {
         try self.beginFrameDraw();
         self.draw_reuse_load_count = 0;
         const capture_reuse = self.reuse_graphics_resources and draw_epoch != 0 and
-            (!@atomicLoad(bool, &adaptive_draw_reuse_capture, .monotonic) or self.draw_reuse_admission.miss());
+            (stream_base != null or !@atomicLoad(bool, &adaptive_draw_reuse_capture, .monotonic) or self.draw_reuse_admission.miss());
+        self.stream_capture_base = stream_base;
+        defer self.stream_capture_base = null;
         self.draw_reuse_reads_complete = capture_reuse;
         self.draw_reuse_recording = capture_reuse;
         if (!capture_reuse and @atomicLoad(bool, &conservative_uncaptured_dependencies, .monotonic)) {
@@ -26571,7 +26635,7 @@ pub const Renderer = struct {
         }
         const read_only_snapshots = tessellation == null and shaderResourcesAreReadOnly(vertex_analysis, vertex_instructions) and
             shaderResourcesAreReadOnly(fragment_analysis, fragment_analysis.program.instructions.items);
-        if (!capture_reuse and read_only_snapshots and @atomicLoad(bool, &defer_vector_only_smem, .monotonic)) {
+        if ((!capture_reuse or stream_base != null) and read_only_snapshots and @atomicLoad(bool, &defer_vector_only_smem, .monotonic)) {
             vertex_bindings.defer_vector_buffer_loads = true;
             fragment_bindings.defer_vector_buffer_loads = true;
             vertex_bindings.conservative_user_data_mask = true;
@@ -37106,6 +37170,7 @@ pub const Renderer = struct {
     }
 
     fn invalidateDrawReuse(self: *Renderer) void {
+        self.stream_plan = null;
         if (self.draw_reuse_vertex) |lease| lease.release();
         if (self.draw_reuse_fragment) |lease| lease.release();
         self.draw_reuse_vertex = null;
@@ -37166,6 +37231,11 @@ pub const Renderer = struct {
                 return;
             }
         }
+        if (self.stream_capture_base) |base| {
+            if (fetch_bounds != null or vertex_storage.mapping_count != 9 or storage.mapping_count != 1 or
+                storage.mappings[0].descriptor_index != 5) return;
+            self.stream_plan = vertex_stream.Plan.capture(base, vertex_scalar, vertex_scalars, vertex_storage) orelse return;
+        }
         const check_count = selectDrawReuseReads(self.guest_memory.?, self.draw_reuse_loads[0..self.draw_reuse_load_count], &self.draw_reuse_sorted_loads);
         self.frame_profile.draw_reuse_tracked_reads +|= self.draw_reuse_load_count - check_count;
         self.draw_reuse_load_count = check_count;
@@ -37198,12 +37268,14 @@ pub const Renderer = struct {
         self.draw_reuse_fragment_mask = fragment_mask;
         self.draw_reuse_shape_valid = shape_ok;
         self.draw_reuse_valid = true;
+        if (self.stream_plan != null) self.frame_profile.stream_captures += 1;
     }
 
     fn captureDrawReuseResources(self: *Renderer, graphics: *const GraphicsResources, storage: *const ComputeResources) bool {
         if (graphics.image_count > self.draw_reuse_images.len or storage.storage_image_count > self.draw_reuse_storage_images.len) return false;
         @memset(&self.draw_reuse_storage_used, false);
         for (self.active_storage_buffers, self.active_storage_offsets, self.active_storage_ranges, self.active_storage_cache_indices, 0..) |buffer, offset, range, cache, index| {
+            if (self.stream_plan != null and index >= 1 and index <= 4) continue;
             if (buffer != 0 and cache == null and
                 (self.draw_upload_buffer == null or buffer != self.draw_upload_buffer.?.handle)) return false;
             self.draw_reuse_storage_used[index] = buffer != 0;
@@ -37228,6 +37300,65 @@ pub const Renderer = struct {
         return true;
     }
 
+    fn resolveStreamMesh(self: *Renderer, reader: gpu.ShaderMemoryReader, draw: GuestDraw, base: u64) ?vertex_stream.Plan.Mesh {
+        self.frame_profile.stream_matches += 1;
+        // drawGuestGraphics has already published GPU-written indices.
+        const range = self.cachedDrawVertexRange(reader, draw) orelse return null;
+        if (range.minimum < 0 or range.maximum < range.minimum) return null;
+        var table: vertex_stream.Table = undefined;
+        reader.read(base, std.mem.asBytes(&table)) catch return null;
+        const mesh = (self.stream_plan orelse return null).resolve(&table, @intCast(range.maximum)) orelse return null;
+        self.flushGuestIndexRange(mesh.base, mesh.span) catch return null;
+        self.frame_profile.stream_resolved += 1;
+        return mesh;
+    }
+
+    /// Fetch all four overlapping views once. Each descriptor still has
+    /// its own aligned offset and the original guest-visible byte count.
+    fn stageStreamMesh(self: *Renderer, memory: GuestMemory, mesh: *const vertex_stream.Plan.Mesh) !bool {
+        const ring = self.draw_upload_buffer orelse return false;
+        const mapped = self.draw_upload_mapping orelse return false;
+        var source: [4096]u8 = undefined;
+        const bytes = source[0..mesh.span];
+        if (!memory.read(memory.context, mesh.base, bytes)) return false;
+        const stride = std.mem.alignForward(usize, mesh.size, draw_upload_alignment);
+        const total = 3 * stride + mesh.size;
+        const snapshots = if (@atomicLoad(bool, &reuse_transient_snapshots, .monotonic)) self.transient_snapshots else null;
+        const offset = blk: {
+            if (snapshots) |cache| {
+                cache.setEntryLimit(@atomicLoad(u32, &transient_snapshot_entries, .monotonic));
+                if (cache.find(mesh.base, bytes)) |entry| if (entry.offsets) |offsets| {
+                    if (entry.slice.size == total and std.mem.eql(u8, &offsets, &mesh.offsets)) {
+                        self.frame_profile.transient_buffer_reuses +|= 4;
+                        self.frame_profile.transient_buffer_reused_bytes +|= mesh.size * 4;
+                        break :blk entry.slice.offset;
+                    }
+                };
+            }
+            // Never wrap over the constant buffers pinned by this replay.
+            // On exhaustion, full preparation can safely recycle the ring.
+            const start = reserveAlignedRange(&self.draw_upload_offset, draw_upload_ring_bytes, total, draw_upload_alignment) orelse return false;
+            for (mesh.offsets, 0..) |delta, i| {
+                @memcpy(mapped[start + i * stride ..][0..mesh.size], bytes[delta..][0..mesh.size]);
+            }
+            if (snapshots) |cache| cache.remember(mesh.base, bytes, .{
+                .slice = .{ .buffer = ring.handle, .offset = start, .size = total },
+                .offsets = mesh.offsets,
+            });
+            self.frame_profile.upload_bytes +|= mesh.size * 4;
+            self.frame_profile.storage_upload_bytes +|= mesh.size * 4;
+            self.frame_profile.transient_buffer_uploads +|= 4;
+            self.frame_profile.transient_buffer_bytes +|= mesh.size * 4;
+            break :blk start;
+        };
+        for (1..5) |slot| {
+            self.draw_reuse_storage_used[slot] = true;
+            self.draw_reuse_storage_cache[slot] = null;
+            self.draw_reuse_storage[slot] = .{ .buffer = ring.handle, .offset = offset + (slot - 1) * stride, .range = mesh.size };
+        }
+        return true;
+    }
+
     fn drawReuseBoundsMatch(self: *Renderer, reader: gpu.ShaderMemoryReader, draw: GuestDraw) bool {
         if (!self.draw_reuse_index_proof.needed and self.draw_reuse_fetch_bounds == null) return true;
         // The index source may be GPU-produced even though the vertex buffers
@@ -37244,6 +37375,12 @@ pub const Renderer = struct {
 
     fn recordDrawReuseRead(self: *Renderer, address: u64, bytes: []const u8) void {
         if (!self.draw_reuse_reads_complete or bytes.len == 0) return;
+        if (self.stream_capture_base) |base| {
+            // These four V# reads and the batched AGC table read are replaced
+            // by a checked read of the current table on every replay.
+            if ((address == base and bytes.len == @sizeOf(vertex_stream.Table)) or
+                (address >= base and address - base < @sizeOf(vertex_stream.Table) and address & 15 == 0 and bytes.len == 16)) return;
+        }
         if (bytes.len > 64) {
             self.draw_reuse_reads_complete = false;
             return;
@@ -37267,6 +37404,7 @@ pub const Renderer = struct {
     fn captureDrawReuseBufferReads(self: *Renderer, resources: *const ComputeResources) bool {
         const memory = self.guest_memory orelse return false;
         for (resources.occupied, resources.addresses, resources.sizes, 0..) |occupied, address, size, slot| {
+            if (self.stream_plan != null and slot >= 1 and slot <= 4) continue;
             if (!occupied or address == 0 or size == 0) continue;
             if (self.active_storage_cache_indices[slot]) |index| {
                 if (index >= self.guest_buffers.items.len) return false;
@@ -40535,6 +40673,9 @@ pub const Renderer = struct {
                     profile.draw_reuse_misses,
                 },
             );
+            if (profile.stream_candidates != 0) std.debug.print("[gpu vertex stream] flip={d} candidates={d} captured={d} key_match={d} resolved={d} replayed={d}\n", .{
+                self.flip_callbacks, profile.stream_candidates, profile.stream_captures, profile.stream_matches, profile.stream_resolved, profile.stream_replays,
+            });
             std.debug.print("[gpu draw reuse] flip={d} reject(scope/reads/scalar/storage/images/source)={d}/{d}/{d}/{d}/{d}/{d} tracked_reads={d} deferred_captures={d}\n", .{
                 self.flip_callbacks,                  profile.draw_reuse_rejections[0], profile.draw_reuse_rejections[1], profile.draw_reuse_rejections[2],
                 profile.draw_reuse_rejections[3],     profile.draw_reuse_rejections[4], profile.draw_reuse_rejections[5], profile.draw_reuse_tracked_reads,
@@ -49905,6 +50046,55 @@ test "buffer descriptors batch final ranges and preserve eager staging outside d
     renderer.flushStorageDescriptors();
     try std.testing.expectEqual(@as(vk.DescriptorSet, 10), Mock.sets[7]);
     try std.testing.expectEqual(@as(u64, 203), Mock.infos[7].buffer);
+}
+
+test "interleaved vertex upload checks bytes and offsets, and never wraps pinned descriptors" {
+    const Source = struct {
+        bytes: [112]u8 = undefined,
+        fn read(ctx: ?*anyopaque, address: u64, dest: []u8) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (address != 0x1000 or dest.len != self.bytes.len) return false;
+            @memcpy(dest, &self.bytes);
+            return true;
+        }
+        fn write(_: ?*anyopaque, _: u64, _: []const u8) bool {
+            return false;
+        }
+    };
+    var source = Source{};
+    for (&source.bytes, 0..) |*byte, i| byte.* = @intCast(i);
+    const memory = GuestMemory{ .context = &source, .read = Source.read, .write = Source.write };
+    const renderer = try std.testing.allocator.create(Renderer);
+    defer std.testing.allocator.destroy(renderer);
+    const cache = try std.testing.allocator.create(TransientSnapshots);
+    defer std.testing.allocator.destroy(cache);
+    cache.* = .{};
+    renderer.transient_snapshots = cache;
+    renderer.frame_profile = .{};
+    var ring: [4096]u8 = undefined;
+    renderer.draw_upload_buffer = .{ .handle = 123, .memory = 456, .size = ring.len };
+    renderer.draw_upload_mapping = &ring;
+    renderer.draw_upload_offset = 0;
+    var mesh = vertex_stream.Plan.Mesh{ .base = 0x1000, .size = 80, .span = 112, .offsets = .{ 12, 0, 32, 28 }, .table = undefined };
+    try std.testing.expect(try renderer.stageStreamMesh(memory, &mesh));
+    for (mesh.offsets, 1..) |delta, slot| {
+        const info = renderer.draw_reuse_storage[slot];
+        try std.testing.expect(info.offset % draw_upload_alignment == 0 and info.range == mesh.size);
+        try std.testing.expectEqualSlices(u8, source.bytes[delta..][0..80], ring[info.offset..][0..80]);
+    }
+    const first = renderer.draw_upload_offset;
+    try std.testing.expect(try renderer.stageStreamMesh(memory, &mesh));
+    try std.testing.expectEqual(first, renderer.draw_upload_offset);
+    mesh.offsets[3] = 16;
+    try std.testing.expect(try renderer.stageStreamMesh(memory, &mesh));
+    try std.testing.expectEqual(@as(u8, 16), ring[renderer.draw_reuse_storage[4].offset]);
+    source.bytes[111] = 222;
+    try std.testing.expect(try renderer.stageStreamMesh(memory, &mesh));
+    try std.testing.expectEqual(@as(u8, 222), ring[renderer.draw_reuse_storage[3].offset + 79]);
+    renderer.draw_upload_offset = draw_upload_ring_bytes;
+    source.bytes[0] = 111;
+    try std.testing.expect(!try renderer.stageStreamMesh(memory, &mesh));
+    try std.testing.expectEqual(draw_upload_ring_bytes, renderer.draw_upload_offset);
 }
 
 test "submission polling preserves unfinished tickets and never waits for later storage output" {

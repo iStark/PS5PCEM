@@ -15,6 +15,8 @@ const display_mode = @import("display_mode.zig");
 const performance_mode = @import("performance_mode.zig");
 const graphics_api = @import("graphics_api.zig");
 const frame_limit = @import("frame_limit.zig");
+const library_cache = @import("launcher_cache.zig");
+var app_io: std.Io = undefined;
 
 comptime {
     // The interface contains a fair amount of Cyrillic text converted to
@@ -48,6 +50,7 @@ const jsonStringValue = common.jsonStringValue;
 test {
     // The shared files' own tests run with each launcher's.
     _ = common;
+    _ = library_cache;
     _ = frame_limit;
 }
 
@@ -123,6 +126,7 @@ const RecentGame = struct {
     title_length: usize = 0,
     identifier: [32]u16 = @splat(0),
     identifier_length: usize = 0,
+    cached: ?bool = null,
     icon: Win32.Bitmap = null,
 };
 var recent_games: [maximum_recent_games]RecentGame = @splat(.{});
@@ -197,6 +201,7 @@ fn tr(phrase: Phrase) []const u8 {
 }
 
 pub fn main(init: std.process.Init) !void {
+    app_io = init.io;
     if (builtin.os.tag != .windows) return error.UnsupportedPlatform;
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     const exporting = args.len > 1 and std.mem.eql(u8, args[1], "--export-library");
@@ -298,6 +303,10 @@ fn windowProcedure(
     long_parameter: isize,
 ) callconv(.winapi) isize {
     switch (message) {
+        Win32.wm_activate => if (word_parameter & 0xffff != 0) {
+            for (recent_games[0..recent_game_count]) |*game| game.cached = null;
+            _ = Win32.InvalidateRect(window, null, 0);
+        },
         Win32.wm_paint => {
             paint(window);
             return 0;
@@ -1217,6 +1226,21 @@ fn drawNavItem(dc: Win32.DeviceContext, page: Page, top: i32, label: Phrase, com
     localizedText(dc, label, .{ .left = 66, .top = top + 13, .right = 200, .bottom = top + 39 }, color, medium_font, Win32.dt_left);
 }
 
+fn refreshLibraryCache() void {
+    const first = library_page * library_page_size;
+    const visible = library_matches[first..@min(first + library_page_size, library_match_count)];
+    for (visible) |i| {
+        if (recent_games[i].cached != null) continue;
+        var path: [1024]u16 = undefined;
+        const len = emulatorHomeDirectory(&path);
+        if (len == 0) return;
+        var utf8: [3072]u8 = undefined;
+        const n = std.unicode.utf16LeToUtf8(&utf8, path[0..len]) catch return;
+        library_cache.refresh(app_io, utf8[0..n], &recent_games, visible);
+        break;
+    }
+}
+
 fn drawLibrary(dc: Win32.DeviceContext) void {
     if (libraryToolbarVisible()) {
         pageHeadingBefore(dc, .library_heading, .library_subtitle, library_search_rect.left - 16);
@@ -1236,6 +1260,7 @@ fn drawLibrary(dc: Win32.DeviceContext) void {
         localizedText(dc, .search_empty, .{ .left = 330, .top = 298, .right = 1038, .bottom = 338 }, 0x00f4f0ea, title_font, Win32.dt_center | Win32.dt_end_ellipsis);
         text(dc, &search_text, @intCast(search_length), .{ .left = 330, .top = 350, .right = 1038, .bottom = 376 }, 0x008b817a, regular_font, Win32.dt_center | Win32.dt_end_ellipsis);
     } else {
+        refreshLibraryCache();
         if (library_view == .table) drawLibraryTableHeader(dc);
         for (0..library_page_size) |slot| {
             const index = libraryGameAtSlot(slot) orelse break;
@@ -1402,6 +1427,7 @@ fn drawLibraryGame(dc: Win32.DeviceContext, game: RecentGame, index: usize, slot
         roundFill(dc, artwork, 10, 0x00352c27);
         text(dc, w("PS5"), -1, .{ .left = artwork.left, .top = artwork.top + 52, .right = artwork.right, .bottom = artwork.bottom }, 0x00ffac64, title_font, Win32.dt_center);
     }
+    library_cache.badge(dc, roundFill, rectangle.left + 6, rectangle.top + 6, game.cached orelse false);
     if (game.title_length != 0) {
         text(dc, &game.title, @intCast(game.title_length), .{ .left = rectangle.left + 10, .top = rectangle.top + 151, .right = rectangle.right - 10, .bottom = rectangle.bottom - 6 }, 0x00f4f0ea, small_font, Win32.dt_center | Win32.dt_end_ellipsis);
     } else {
@@ -1466,7 +1492,7 @@ fn drawMagnifier(dc: Win32.DeviceContext, x: i32, y: i32, colour: u32) void {
 }
 
 /// Column positions shared by the header and every row.
-const table_title_left = 340;
+const table_title_left = 360;
 const table_identifier_left = 700;
 const table_folder_left = 812;
 const table_folder_right = 1030;
@@ -1493,6 +1519,7 @@ fn drawLibraryRow(dc: Win32.DeviceContext, game: RecentGame, index: usize, slot:
     } else {
         roundFill(dc, icon, 6, 0x00352c27);
     }
+    library_cache.badge(dc, roundFill, row.left + 47, row.top + 7, game.cached orelse false);
     const line = Win32.dt_left | Win32.dt_vertical_center | Win32.dt_single_line;
     const title_area = Rect{ .left = table_title_left, .top = row.top, .right = table_identifier_left - 12, .bottom = row.bottom };
     text(dc, &game.title, @intCast(game.title_length), title_area, 0x00f4f0ea, regular_font, line | Win32.dt_end_ellipsis);
@@ -2245,6 +2272,13 @@ fn drawUpdateButton(dc: Win32.DeviceContext) void {
 }
 
 fn drawFooter(dc: Win32.DeviceContext) void {
+    if (current_page == .library and !hovered_recent_remove and !status_error) {
+        if (hovered_recent_game) |index| if (index < recent_game_count) {
+            const cached = recent_games[index].cached orelse false;
+            localizedText(dc, if (cached) .vulkan_cache_found else .vulkan_cache_missing, .{ .left = 600, .top = 121, .right = 1086, .bottom = 141 }, if (cached) 0x00a4e36b else 0x00bdb4af, small_font, Win32.dt_right | Win32.dt_end_ellipsis);
+            return;
+        };
+    }
     if (status_length == 0) return;
     text(dc, &status_text, @intCast(status_length), .{ .left = 600, .top = 124, .right = 1086, .bottom = 146 }, if (status_error) 0x006b77ff else 0x0068d391, small_font, languageTextFormat(language, Win32.dt_right | Win32.dt_end_ellipsis));
 }
@@ -3327,6 +3361,7 @@ const Win32 = if (builtin.os.tag == .windows) struct {
     const show_normal: i32 = 5;
     const show_minimized: i32 = 2;
     const wm_destroy: u32 = 0x0002;
+    const wm_activate: u32 = 0x0006;
     const wm_paint: u32 = 0x000f;
     const wm_close: u32 = 0x0010;
     const wm_erase_background: u32 = 0x0014;

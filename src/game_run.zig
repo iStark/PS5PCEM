@@ -1381,6 +1381,7 @@ fn run(init: std.process.Init) !bool {
             .resource_preparation_workers = resource_preparation_workers,
             .adaptive_resource_workers = adaptive_resource_workers,
             .compute_warmup_directory = compute_warmup_directory,
+            .cache_title = title_identifier,
             .enable_canonical_image_aliases = enable_canonical_aliases,
             .enable_timeline_scheduler = enable_timeline_scheduler,
             .defer_shader_fault_checks = enable_timeline_scheduler,

@@ -20,6 +20,7 @@ const display_mode = @import("display_mode.zig");
 const performance_mode = @import("performance_mode.zig");
 const graphics_api = @import("graphics_api.zig");
 const frame_limit = @import("frame_limit.zig");
+const library_cache = @import("launcher_cache.zig");
 
 const Language = common.Language;
 const language_labels = common.language_labels;
@@ -28,6 +29,7 @@ const Phrase = common.Phrase;
 test {
     // The shared files' own tests run with each launcher's.
     _ = common;
+    _ = library_cache;
     _ = frame_limit;
 }
 
@@ -99,6 +101,7 @@ const RecentGame = struct {
     title_length: usize = 0,
     identifier: [32]u8 = @splat(0),
     identifier_length: usize = 0,
+    cached: ?bool = null,
     /// A GdkPixbuf of the title's icon0.png, owned by this entry.
     icon: ?*anyopaque = null,
 };
@@ -430,6 +433,7 @@ pub fn main(init: std.process.Init) !void {
     native.gtk_window_set_position(window, 1);
     if (brand_icon) |icon| native.gtk_window_set_icon(window, icon);
     connect(window, "destroy", @ptrCast(&onDestroy));
+    connect(window, "focus-in-event", @ptrCast(&onWindowFocus));
     connect(window, "key-press-event", @ptrCast(&onKeyPress));
 
     const layout = native.gtk_fixed_new() orelse return error.WindowCreationFailed;
@@ -465,6 +469,12 @@ fn onDestroy(_: *anyopaque, _: ?*anyopaque) callconv(.c) void {
     // Closing the launcher abandons the extraction, as on Windows.
     if (extract_pid > 0) _ = std.c.kill(extract_pid, std.c.SIG.TERM);
     native.gtk_main_quit();
+}
+
+fn onWindowFocus(_: *anyopaque, _: *anyopaque, _: ?*anyopaque) callconv(.c) c_int {
+    for (recent_games[0..recent_game_count]) |*game| game.cached = null;
+    redraw();
+    return 0;
 }
 
 fn redraw() void {
@@ -1209,6 +1219,14 @@ fn drawLibrary(cr: *anyopaque) void {
         localizedText(cr, .search_empty, .{ .left = 330, .top = 298, .right = 1038, .bottom = 338 }, 0x00f4f0ea, .title, .{ .alignment = .center });
         text(cr, search_text[0..search_length], .{ .left = 330, .top = 350, .right = 1038, .bottom = 376 }, 0x008b817a, .regular, .{ .alignment = .center });
     } else {
+        const first = library_page * library_page_size;
+        const visible = library_matches[first..@min(first + library_page_size, library_match_count)];
+        for (visible) |i| {
+            if (recent_games[i].cached != null) continue;
+            var path: [4096]u8 = undefined;
+            if (emulatorHomeDirectory(&path)) |home| library_cache.refresh(app_io, home, &recent_games, visible);
+            break;
+        }
         if (library_view == .table) drawLibraryTableHeader(cr);
         for (0..library_page_size) |slot| {
             const index = libraryGameAtSlot(slot) orelse break;
@@ -1367,6 +1385,7 @@ fn drawLibraryGame(cr: *anyopaque, game: *const RecentGame, index: usize, slot: 
         roundFill(cr, artwork, 10, 0x00352c27);
         text(cr, "PS5", artwork, 0x00ffac64, .title, .{ .alignment = .center, .vertical_center = true });
     }
+    library_cache.badge(cr, roundFill, rectangle.left + 6, rectangle.top + 6, game.cached orelse false);
     const label_area = Rect{ .left = rectangle.left + 10, .top = rectangle.top + 151, .right = rectangle.right - 10, .bottom = rectangle.bottom - 6 };
     if (game.title_length != 0) {
         text(cr, game.title[0..game.title_length], label_area, 0x00f4f0ea, .small, .{ .alignment = .center });
@@ -1423,7 +1442,7 @@ fn drawMagnifier(cr: *anyopaque, x: i32, y: i32, colour: u32) void {
     native.cairo_stroke(cr);
 }
 
-const table_title_left = 340;
+const table_title_left = 360;
 const table_identifier_left = 700;
 const table_folder_left = 812;
 const table_folder_right = 1030;
@@ -1446,6 +1465,7 @@ fn drawLibraryRow(cr: *anyopaque, game: *const RecentGame, index: usize, slot: u
     } else {
         roundFill(cr, icon, 6, 0x00352c27);
     }
+    library_cache.badge(cr, roundFill, row.left + 47, row.top + 7, game.cached orelse false);
     const line = TextOptions{ .vertical_center = true };
     text(cr, game.title[0..game.title_length], .{ .left = table_title_left, .top = row.top, .right = table_identifier_left - 12, .bottom = row.bottom }, 0x00f4f0ea, .regular, line);
     text(cr, game.identifier[0..game.identifier_length], .{ .left = table_identifier_left, .top = row.top, .right = table_folder_left - 12, .bottom = row.bottom }, 0x00a39890, .small, line);
@@ -1584,6 +1604,13 @@ fn drawUpdateButton(cr: *anyopaque) void {
 }
 
 fn drawFooter(cr: *anyopaque) void {
+    if (current_page == .library and !hovered_recent_remove and !status_error) {
+        if (hovered_recent_game) |index| if (index < recent_game_count) {
+            const cached = recent_games[index].cached orelse false;
+            localizedText(cr, if (cached) .vulkan_cache_found else .vulkan_cache_missing, .{ .left = 600, .top = 121, .right = 1086, .bottom = 141 }, if (cached) 0x00a4e36b else 0x00bdb4af, .small, .{ .alignment = .right });
+            return;
+        };
+    }
     if (status_length == 0) return;
     text(cr, status_text[0..status_length], .{ .left = 600, .top = 124, .right = 1086, .bottom = 146 }, if (status_error) 0x006b77ff else 0x0068d391, .small, .{ .alignment = .right });
 }

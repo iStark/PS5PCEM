@@ -6,6 +6,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const vk = @import("api.zig");
+const title_cache = @import("title_cache.zig");
 
 pub const Source = struct {
     device: vk.Device,
@@ -18,6 +19,8 @@ pub const Source = struct {
     mapped_file_threshold: usize = 16 * 1024 * 1024,
     directory: std.Io.Dir,
     path: []const u8,
+    /// Immutable until the saver joins, like the source directory and path.
+    title_index: ?*const title_cache.Index = null,
 };
 
 pub const Saver = struct {
@@ -149,8 +152,13 @@ const Job = struct {
             }
         }
         self.phase = .replace;
+        const stat = if (source.title_index != null) source.directory.statFile(io, temporary, .{}) catch null else null;
         try source.directory.rename(temporary, source.directory, source.path, io);
         self.saved = true;
+        // A missing library indicator must never invalidate a usable cache.
+        if (stat) |snapshot| source.title_index.?.save(source.directory, io, snapshot) catch |err| {
+            std.debug.print("[vulkan cache] title index write failed: {s}\n", .{@errorName(err)});
+        };
         if (data_size > 256 * 1024 * 1024)
             std.debug.print("[vulkan cache] persisted {d} MiB driver pipeline cache asynchronously\n", .{data_size / (1024 * 1024)});
     }
@@ -197,6 +205,7 @@ const TestDriver = struct {
     reads: std.atomic.Value(u32) = .init(0),
     fail: bool = false,
     invalid_size: bool = false,
+    payload: []const u8 = "complete snapshot",
 
     fn get(device: vk.Device, _: vk.PipelineCache, size: *usize, data: ?*anyopaque) callconv(vk.call) vk.Result {
         const self: *TestDriver = @ptrCast(@alignCast(device));
@@ -209,7 +218,7 @@ const TestDriver = struct {
                 size.* += 1;
                 return vk.success;
             }
-            const value = "complete snapshot";
+            const value = self.payload;
             if (size.* < value.len) return vk.error_device_lost;
             @memcpy(@as([*]u8, @ptrCast(destination))[0..value.len], value);
             // Drivers may write fewer bytes than the initial size query.
@@ -218,6 +227,39 @@ const TestDriver = struct {
         return vk.success;
     }
 };
+
+test "only a committed cache replacement credits another title" {
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    const dir = temporary.dir;
+    const io = std.testing.io;
+    var driver = TestDriver{ .released = .init(true), .payload = "x" ** 64 };
+    var index = title_cache.Index{};
+    var saver = Saver{};
+    var source = Source{
+        .device = @ptrCast(&driver),
+        .cache = 1,
+        .get_data = TestDriver.get,
+        .generation = 1,
+        .maximum_bytes = 128,
+        .directory = dir,
+        .path = title_cache.driver_path,
+        .title_index = &index,
+    };
+    index.add("PPSA00001");
+    saver.finish(source);
+    index.add("PPSA00002");
+    driver.fail = true;
+    source.generation += 1;
+    saver.finish(source);
+    const previous = title_cache.Index.load(dir, io, try dir.statFile(io, source.path, .{}));
+    try std.testing.expect(previous.contains("PPSA00001"));
+    try std.testing.expect(!previous.contains("PPSA00002"));
+    driver.fail = false;
+    saver.finish(source);
+    const next = title_cache.Index.load(dir, io, try dir.statFile(io, source.path, .{}));
+    try std.testing.expect(next.contains("PPSA00001") and next.contains("PPSA00002"));
+}
 
 test "mapped pipeline snapshots preserve the old cache on failure and truncate to the written length" {
     if (builtin.os.tag != .windows) return error.SkipZigTest;

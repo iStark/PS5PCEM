@@ -7,7 +7,7 @@
 const std = @import("std");
 const compiler = @import("pipeline_compiler.zig");
 const allocator = std.heap.page_allocator;
-pub const maximum_module_bytes = 16 * 1024 * 1024;
+pub const maximum_module_bytes = @import("title_cache.zig").maximum_module_bytes;
 const maximum_catalog_bytes = 512 * 1024 * 1024;
 const maximum_save_bytes = 32 * 1024 * 1024;
 const maximum_jobs = 2048;
