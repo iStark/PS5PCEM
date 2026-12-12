@@ -295,6 +295,8 @@ test "depth bias converts matching precision and selects only surviving faces" {
 pub const Interface = struct {
     mask: u32 = 0,
     flat_mask: u32 = 0,
+    explicit_mask: u32 = 0,
+    flat_vertex: u2 = 0,
     defaults: [32]?u2 = @splat(null),
     controls: [32]u32 = undefined,
     locations: [32]u8 = undefined,
@@ -505,34 +507,54 @@ pub fn linkInterfaceWithNgg(state: *const gpu.State, vertex: []const gpu.ShaderI
         location.* = @intCast(i);
         control.* = state.readRegister(.context, 0x191 + @as(u32, @intCast(i))) orelse @as(u32, @intCast(i));
         if (inputs.attributes & (@as(u32, 1) << @intCast(i)) == 0) continue;
-        // OFFSET's high bit selects DEFAULT_VAL instead of a VS PARAM. No
-        // producer varying is required; flat+default denotes a different
-        // hardware mode and is deliberately not accepted here.
-        if (control.* & 0x20 != 0) {
+        // OFFSET[5] selects DEFAULT_VAL only for a non-flat input. With
+        // FLAT_SHADE it selects explicit vertex reads from PARAM[4:0].
+        if (control.* & 0x420 == 0x20) {
             if (control.* & ~@as(u32, 0x33f) != 0) return error.FragmentInterpolationModeNotImplemented;
             result.defaults[i] = @truncate(control.* >> 8);
             result.mask &= ~(@as(u32, 1) << @intCast(i));
             continue;
         }
-        // Smooth and flat PARAM inputs map to native rasterizer inputs.
-        // Custom and point-sprite modes still need lowering.
-        if (control.* & ~@as(u32, 0x41f) != 0) {
+        if (control.* & ~@as(u32, 0x43f) != 0) {
             std.debug.print("[d3d12 interpolation] attr={d} control=0x{x} exports=0x{x}\n", .{ i, control.*, outputs.parameters });
             return error.FragmentInterpolationModeNotImplemented;
         }
+        if (control.* & 0x20 != 0) result.explicit_mask |= @as(u32, 1) << @intCast(i);
         if (control.* & 0x400 != 0) result.flat_mask |= @as(u32, 1) << @intCast(i);
         if (outputs.parameters & (@as(u32, 1) << @intCast(control.* & 0x1f)) == 0) return error.MissingVertexParameterExport;
     }
-    for (fragment) |inst| if (inst.opcode == .v_interp_mov_f32) {
-        // MOV P0 on a flat attribute is exactly the provoking vertex value.
-        // P10/P20 and smooth/custom per-vertex reads require barycentrics.
-        if (inst.src1.value >= 32 or inst.src0.value != 2 or
-            (result.defaults[inst.src1.value] == null and result.flat_mask & (@as(u32, 1) << @intCast(inst.src1.value)) == 0))
+    // All native flat varyings share one leading vertex. Custom VINTRP
+    // selectors 2/0/1 read absolute vertices 0/1/2, just as in the
+    // per-vertex SPIR-V path. One cyclic rotation can satisfy a common
+    // selector, including any ordinary flat attributes in the same shader.
+    var selected: ?u2 = null;
+    if (result.flat_mask & ~result.explicit_mask != 0)
+        selected = if ((state.readRegister(.context, 0x205) orelse 0) & (1 << 19) != 0) 2 else 0;
+    for (fragment) |inst| {
+        switch (inst.opcode) {
+            .v_interp_mov_f32, .v_interp_p1_f32, .v_interp_p2_f32 => {},
+            else => continue,
+        }
+        if (inst.src1.value >= 32) return error.FragmentPerVertexInterpolationNotImplemented;
+        const bit = @as(u32, 1) << @intCast(inst.src1.value);
+        if (result.explicit_mask & bit != 0) {
+            if (inst.opcode != .v_interp_mov_f32) return error.FragmentInterpolationModeNotImplemented;
+            const index: u2 = switch (inst.src0.value) {
+                2 => 0,
+                0 => 1,
+                1 => 2,
+                else => return error.FragmentPerVertexInterpolationNotImplemented,
+            };
+            if (selected != null and selected.? != index) return error.FragmentPerVertexInterpolationNotImplemented;
+            selected = index;
+        } else if (inst.opcode == .v_interp_mov_f32 and (inst.src0.value != 2 or
+            (result.defaults[inst.src1.value] == null and result.flat_mask & bit == 0)))
         {
             std.debug.print("[d3d12 interpolation MOV] pc=0x{x} attr={d} source={d} flat=0x{x}\n", .{ inst.pc, inst.src1.value, inst.src0.value, result.flat_mask });
             return error.FragmentPerVertexInterpolationNotImplemented;
         }
-    };
+    }
+    result.flat_vertex = selected orelse 0;
     return result;
 }
 
@@ -638,14 +660,35 @@ test "fragment interface rejects absent exports and unsupported interpolation in
         mov[0].src0.value = 2;
         _ = try linkInterface(&state, &.{}, &mov);
     }
-    try state.writeRegister(.context, 0x191, 0x420);
+    try state.writeRegister(.context, 0x191, 0x423);
     try std.testing.expectError(error.FragmentInterpolationModeNotImplemented, linkInterface(&state, &vertex, &fragment));
+    const explicit = try linkInterface(&state, &vertex, &mov);
+    try std.testing.expectEqual(@as(u32, 1), explicit.flat_mask);
+    try std.testing.expectEqual(@as(u32, 1), explicit.mask);
+    try std.testing.expectEqual(@as(?u2, null), explicit.defaults[0]);
+    try std.testing.expectError(error.MissingVertexParameterExport, linkInterface(&state, &.{}, &mov));
+    for ([_]u32{ 2, 0, 1 }, 0..) |source, index| {
+        mov[0].src0.value = source;
+        try std.testing.expectEqual(@as(u2, @intCast(index)), (try linkInterface(&state, &vertex, &mov)).flat_vertex);
+    }
+    var mixed = [_]gpu.ShaderInstruction{ mov[0], mov[0] };
+    mixed[1].src0.value = 0;
+    try std.testing.expectError(error.FragmentPerVertexInterpolationNotImplemented, linkInterface(&state, &vertex, &mixed));
+    try state.writeRegister(.context, 0x192, 0x403);
+    mixed[1].src1.value = 1;
+    mixed[1].src0.value = 2;
+    try std.testing.expectError(error.FragmentPerVertexInterpolationNotImplemented, linkInterface(&state, &vertex, &mixed));
+    try state.writeRegister(.context, 0x205, 1 << 19);
+    try std.testing.expectEqual(@as(u2, 2), (try linkInterface(&state, &vertex, &mixed)).flat_vertex);
+    mov[0].src0.value = 3;
+    try std.testing.expectError(error.FragmentPerVertexInterpolationNotImplemented, linkInterface(&state, &vertex, &mov));
 }
 
 /// D3D12 selects the first vertex for flat triangle-list inputs. A cyclic
-/// rotation selects the guest's last vertex without changing winding, vertex
+/// rotation selects the requested vertex without changing winding, vertex
 /// IDs, culling, or the smooth attributes of a mixed interface.
-pub fn lastProvokingTriangleList(allocator: std.mem.Allocator, draw: *native.Draw, indices: []u8) ![]u8 {
+pub fn rotateTriangleList(allocator: std.mem.Allocator, draw: *native.Draw, indices: []u8, first: u2) ![]u8 {
+    std.debug.assert(first == 1 or first == 2);
     const count = if (draw.index_count != 0) draw.index_count else draw.vertex_count;
     if (draw.topology != 4) return error.FlatProvokingTopologyNotImplemented;
     if (indices.len != 0) {
@@ -654,10 +697,11 @@ pub fn lastProvokingTriangleList(allocator: std.mem.Allocator, draw: *native.Dra
         var i: usize = 0;
         while (i + 2 < count) : (i += 3) {
             const triangle = indices[i * width ..][0 .. 3 * width];
-            var last: [4]u8 = undefined;
-            @memcpy(last[0..width], triangle[2 * width ..][0..width]);
-            std.mem.copyBackwards(u8, triangle[width..], triangle[0 .. 2 * width]);
-            @memcpy(triangle[0..width], last[0..width]);
+            var original: [12]u8 = undefined;
+            @memcpy(original[0..triangle.len], triangle);
+            const split = first * width;
+            @memcpy(triangle[0 .. triangle.len - split], original[split..triangle.len]);
+            @memcpy(triangle[triangle.len - split ..], original[0..split]);
         }
         return indices;
     }
@@ -666,7 +710,7 @@ pub fn lastProvokingTriangleList(allocator: std.mem.Allocator, draw: *native.Dra
     errdefer allocator.free(output);
     for (0..count) |i| {
         const base = i - i % 3;
-        const offset = if (base + 2 < count) base + (i % 3 + 2) % 3 else i;
+        const offset = if (base + 2 < count) base + (i % 3 + first) % 3 else i;
         const index = try std.math.add(u32, draw.first_vertex, @intCast(offset));
         std.mem.writeInt(u32, output[i * 4 ..][0..4], index, .little);
     }
@@ -692,7 +736,7 @@ test "last provoking rotation preserves index encoding base and incomplete tails
         } else if (width == 4) {
             std.mem.writeInt(u32, input[i * 4 ..][0..4], @intCast(i + 9), .little);
         };
-        const output = try lastProvokingTriangleList(std.testing.allocator, &draw, input);
+        const output = try rotateTriangleList(std.testing.allocator, &draw, input, 2);
         defer std.testing.allocator.free(output);
         for ([_]u32{ 11, 9, 10, 14, 12, 13, 15, 16 }, 0..) |expected, i| {
             const actual = if (draw.index_element_bytes == 2) std.mem.readInt(u16, output[i * 2 ..][0..2], .little) else std.mem.readInt(u32, output[i * 4 ..][0..4], .little);

@@ -856,7 +856,8 @@ pub fn build(b: *std.Build) void {
     });
     const install_d3d12_smoke = b.addInstallArtifact(d3d12_smoke, .{});
     install_d3d12_smoke.step.dependOn(d3d12_runtime);
-    d3d12_smoke.stack_size = 16 * 1024 * 1024;
+    // Debug keeps the nested graphics probes' guest state on the stack.
+    d3d12_smoke.stack_size = if (optimize == .Debug) 128 * 1024 * 1024 else 16 * 1024 * 1024;
     b.step("build-d3d12-smoke", "Build the native Direct3D 12 hardware probe").dependOn(&install_d3d12_smoke.step);
     const run_d3d12_smoke = if (target.result.os.tag == .windows)
         b.addSystemCommand(&.{b.getInstallPath(.bin, "d3d12-smoke.exe")})

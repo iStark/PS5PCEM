@@ -15,10 +15,13 @@ pub fn colorLayout(target: gpu.resources.ColorTarget) !gpu.SurfaceLayout {
         target.last_array_slice + @as(u32, 1) < target.depth or
         target.base_array_slice != 0 or target.maximum_mip != 0 or target.mip_level != 0))
         return error.UnsupportedRenderTargetLayout;
+    // A 2D array may expose just one slice. The CB view selects that
+    // slice, while DEPTH describes the allocation behind it.
     if (target.component_swap > 1 or
         target.samples_log2 != 0 or target.fragments_log2 != 0 or target.mip_level > target.maximum_mip or
-        target.resource_type > 2 or (target.resource_type != 2 and (target.depth > 1 or
-        target.base_array_slice != target.last_array_slice or target.last_array_slice >= 2048)) or
+        target.resource_type > 2 or (target.resource_type == 0 and target.depth > 1) or
+        (target.resource_type == 1 and target.depth > 1 and (target.depth > 2048 or target.last_array_slice >= target.depth)) or
+        (target.resource_type != 2 and (target.base_array_slice != target.last_array_slice or target.last_array_slice >= 2048)) or
         // DCC publication for subresources needs its own metadata view. The
         // plain-color path can preserve all neighboring mip/slice bytes.
         (target.dcc_enabled and (target.maximum_mip != 0 or target.base_array_slice != 0)) or
@@ -844,6 +847,30 @@ test "color formats preserve signed and half-float encodings and reject their un
     target.number_type = 7;
     try std.testing.expectEqual(@as(u32, 2), try colorFormat(target));
     try std.testing.expectEqual(@as(u32, 16), (try colorLayout(target)).block.bytes_per_element);
+}
+
+test "2D array color views stage only the selected slice" {
+    var target = std.mem.zeroes(gpu.resources.ColorTarget);
+    target.address = 0x1013800000;
+    target.width = 480;
+    target.height = 270;
+    target.depth = 2;
+    target.resource_type = 1;
+    target.format = 10;
+    target.tile_mode = .render_target;
+    const first = try colorLayout(target);
+    try std.testing.expectEqual(@as(u32, 1), first.layers);
+    try std.testing.expectEqual(@as(u64, 480 * 270 * 4), first.staging_bytes);
+    target.last_array_slice = 1;
+    try std.testing.expectError(error.UnsupportedRenderTargetLayout, colorLayout(target));
+    target.base_array_slice = 1;
+    const second = try colorLayout(target);
+    try std.testing.expectEqual(first.staging_bytes, second.staging_bytes);
+    try std.testing.expectEqual(@as(u32, 1), second.first_slice);
+    try std.testing.expectEqual(2 * first.required_source_bytes, second.required_source_bytes);
+    target.base_array_slice = 2;
+    target.last_array_slice = 2;
+    try std.testing.expectError(error.UnsupportedRenderTargetLayout, colorLayout(target));
 }
 
 test "volume render targets preserve all slices through guest tiling" {

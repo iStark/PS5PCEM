@@ -146,7 +146,7 @@ pub const Error = std.mem.Allocator.Error || error{
     MissingAttachment,
     MissingDepthTarget,
     OverlappingBufferViewsNotImplemented,
-    PositiveYOrMirroredViewportNotImplemented,
+    InvalidViewportExtent,
     ReadOnlyDepthDecompressionNotImplemented,
     ComputeImageOperationNotImplemented,
     ComputeImageLayoutNotImplemented,
@@ -1066,13 +1066,17 @@ pub const Renderer = struct {
         draw_state.front_ccw = @intFromBool(!render.raster.clockwise_front_face);
         draw_state.write_mask = if (target) |color| color.write_mask & (render.shader_mask & 0xf) else 0;
         var depth_transform: ?rdna2.spirv.VertexDepthTransform = null;
+        var flip_vertex_y = false;
         if (render.viewport) |vp| {
-            if (vp.x_scale <= 0 or vp.y_scale >= 0) return error.PositiveYOrMirroredViewportNotImplemented;
+            if (vp.x_scale <= 0 or vp.y_scale == 0) return error.InvalidViewportExtent;
+            // D3D12 maps +Y to the top of a positive-height viewport.
+            // Preserve a positive guest scale by inverting clip Y in the VS.
+            flip_vertex_y = vp.y_scale > 0;
             const position_z_enabled = ((state.readRegister(.context, 0x1b4) orelse 0) & (state.readRegister(.context, 0x1b3) orelse 0)) & (1 << 10) != 0;
             const depth = try graphics.viewportDepth(state, vp, render.raster.zero_to_one_depth, depth_active, position_z_enabled);
             depth_transform = depth.transform;
             draw_state.depth_clip_enabled = @intFromBool(depth_transform == null);
-            draw_state.viewport = .{ vp.x_offset - vp.x_scale, vp.y_offset + vp.y_scale, vp.x_scale * 2, -vp.y_scale * 2, depth.range[0], depth.range[1] };
+            draw_state.viewport = .{ vp.x_offset - vp.x_scale, vp.y_offset - @abs(vp.y_scale), vp.x_scale * 2, @abs(vp.y_scale) * 2, depth.range[0], depth.range[1] };
         }
         if (render.scissor) |scissor| draw_state.scissor = .{ scissor.left, scissor.top, scissor.right, scissor.bottom };
         const vs_bindings = try gpu.ShaderBindings.capture(state, routing.stage, null, self.reader());
@@ -1118,10 +1122,11 @@ pub const Renderer = struct {
         const interface = try graphics.linkInterfaceWithNgg(state, vs.program.instructions.items, ps.program.instructions.items, if (triangle_copy) 1 else 0);
         if (interface.flat_mask != 0) {
             if (rectangle) return error.FlatRectangleInterpolationNotImplemented;
-            const last = (state.readRegister(.context, 0x205) orelse 0) & (1 << 19) != 0;
             // Fans already rotate the selected rim vertex during expansion.
-            if (last and render.primitive_type != 5)
-                indices = try graphics.lastProvokingTriangleList(self.allocator, &draw_state, indices);
+            if (interface.explicit_mask != 0 and render.primitive_type != 4)
+                return error.FlatProvokingTopologyNotImplemented;
+            if (interface.flat_vertex != 0 and render.primitive_type != 5)
+                indices = try graphics.rotateTriangleList(self.allocator, &draw_state, indices, interface.flat_vertex);
         }
         if (render.primitive_type == 7 and !ngg_rectangle) {
             if (args.count % 3 != 0) return error.IncompleteRectangleList;
@@ -1172,6 +1177,7 @@ pub const Renderer = struct {
             .layered_rendering = draw_state.color_depth > 1,
             .layer_varying_location = if (draw_state.color_depth > 1) 32 else null,
             .convert_negative_one_to_one_depth = !render.raster.zero_to_one_depth and depth_transform == null,
+            .flip_vertex_y = flip_vertex_y,
             .vertex_depth_transform = depth_transform,
             .scalar_registers = vs_scalar[0..vs_scalar_count],
             .dynamic_scalar_binding = .{ .binding = 10 },

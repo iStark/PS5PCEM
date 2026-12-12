@@ -3465,19 +3465,30 @@ fn guestVaryingProbe(allocator: std.mem.Allocator, vertex: []const u32) !void {
     }
     std.debug.print("PASS native interpolated RDNA2 PARAM values and two ATTR inputs remapped to PARAM3\n", .{});
     const smooth = memory.data[0x2000..0x5000].*;
-    try state.writeRegister(.context, 0x191, 0x403); // Flat ATTR0; smooth ATTR4 still aliases PARAM3.
-    for ([_]bool{ false, true }) |mov| for ([_]bool{ false, true }) |last| for ([_]u32{ 0, 1, 2, 4 }) |width| {
+    // ATTR0 and smooth ATTR4 share PARAM3. Its X values distinguish all
+    // three vertices, including a custom MOV reading the middle vertex.
+    const cases = [_]struct { control: u32, mov: ?u2, last: bool = false, red: u8 }{
+        .{ .control = 0x403, .mov = null, .red = 32 },
+        .{ .control = 0x403, .mov = null, .last = true, .red = 223 },
+        .{ .control = 0x403, .mov = 2, .red = 32 },
+        .{ .control = 0x403, .mov = 2, .last = true, .red = 223 },
+        .{ .control = 0x423, .mov = 2, .red = 32 },
+        .{ .control = 0x423, .mov = 0, .red = 128 },
+        .{ .control = 0x423, .mov = 1, .red = 223 },
+    };
+    for (cases) |case| for ([_]u32{ 0, 1, 2, 4 }) |width| {
+        try state.writeRegister(.context, 0x191, case.control);
         words.clearRetainingCapacity();
         for (0..4) |component| {
             const attr: u32 = if (component % 2 == 0) 0 else 4;
-            if (mov and attr == 0) {
-                try words.append(allocator, 0xc8020002 | (@as(u32, @intCast(component)) << 18) | (@as(u32, @intCast(component)) << 8));
+            if (case.mov != null and attr == 0) {
+                try words.append(allocator, 0xc8020000 | @as(u32, case.mov.?) | (@as(u32, @intCast(component)) << 18) | (@as(u32, @intCast(component)) << 8));
             } else for (0..2) |phase| try words.append(allocator, 0xc8000000 | (@as(u32, @intCast(component)) << 18) |
                 (@as(u32, @intCast(phase)) << 16) | (attr << 10) | (@as(u32, @intCast(component)) << 8) | @as(u32, @intCast(phase)));
         }
         try words.appendSlice(allocator, &.{ 0xf800080f, 0x03020100, 0xbf810000 });
         @memcpy(memory.data[0x400..][0 .. words.items.len * 4], std.mem.sliceAsBytes(words.items));
-        try state.writeRegister(.context, 0x205, if (last) 1 << 19 else 0);
+        try state.writeRegister(.context, 0x205, if (case.last) 1 << 19 else 0);
         @memset(memory.data[0x2000..0x5000], 0);
         if (width == 0) {
             _ = try executor.execute(&.{ command(gpu.pm4.draw_index_auto, 2), 3, 2 });
@@ -3493,14 +3504,14 @@ fn guestVaryingProbe(allocator: std.mem.Allocator, vertex: []const u32) !void {
         }
         for (memory.data[0x2000..0x5000], 0..) |actual, i| {
             const covered = i < 37 * 72 * 4 and smooth[i - i % 4 + 3] == 255;
-            const expected: u8 = if (covered and i % 4 == 0) (if (last) 223 else 32) else smooth[i];
+            const expected: u8 = if (covered and i % 4 == 0) case.red else smooth[i];
             if (@abs(@as(i16, actual) - expected) > 1) {
-                std.debug.print("Flat mismatch MOV={} last={} width={d} byte={d}: {d} expected {d}\n", .{ mov, last, width, i, actual, expected });
+                std.debug.print("Flat mismatch {any} width={d} byte={d}: {d} expected {d}\n", .{ case, width, i, actual, expected });
                 return error.FlatInterpolationMismatch;
             }
         }
     };
-    std.debug.print("PASS 16 mixed flat/smooth full-frame comparisons: MOV P0/P1-P2, first/last provoking vertices, auto/8/16/32-bit indices, shared PARAM and untouched guest index storage\n", .{});
+    std.debug.print("PASS 28 mixed flat/smooth full-frame comparisons: first/last provoking vertices, all custom MOV selectors, auto/8/16/32-bit indices, shared PARAM and untouched guest index storage\n", .{});
     // Hardware default inputs need no matching vertex export. Exercise all
     // presets and repeat one to check the translation/PSO cache identity.
     @memcpy(memory.data[0x200..][0 .. vertex.len * 4], std.mem.sliceAsBytes(vertex));
@@ -4252,6 +4263,22 @@ fn guestResourcesProbe(allocator: std.mem.Allocator, staging_limit: usize, uploa
     @memset(memory.data[0x2000..0x5000], 0);
     _ = try executor.execute(&.{ command(gpu.pm4.draw_index_auto, 2), 3, 2 });
     if (!std.mem.eql(u8, &baseline, memory.data[0x2000..0x5000])) return error.UnobservedDepthChangedColor;
+    // Keep the same shader, texture and viewport center. Changing just the
+    // Y direction must mirror both coverage and sampled colors on the GPU.
+    try state.writeRegister(.context, 0x111, @bitCast(@as(f32, 18.5)));
+    try state.writeRegister(.context, 0x3b8, (1 << 24) | 1); // First slice of a two-slice 2D array.
+    @memset(memory.data[0x2000..0x5000], 0);
+    _ = try executor.execute(&.{ command(gpu.pm4.draw_index_auto, 2), 3, 2 });
+    for (0..37) |y| {
+        const row = memory.data[0x2000 + y * 72 * 4 ..][0 .. 72 * 4];
+        const expected = baseline[(36 - y) * 72 * 4 ..][0 .. 72 * 4];
+        for (row, expected) |actual, wanted| {
+            if (@abs(@as(i16, actual) - wanted) > 1) return error.PositiveViewportReadbackMismatch;
+        }
+    }
+    try state.writeRegister(.context, 0x111, @bitCast(@as(f32, -18.5)));
+    try state.writeRegister(.context, 0x3b8, 0);
+    std.debug.print("PASS positive viewport Y mirrors the textured triangle in a single array slice\n", .{});
     try state.writeRegister(.context, 0x1b3, 1 << 10);
     try state.writeRegister(.context, 0x1b4, 1 << 10);
     const packet: gpu.pm4.Packet = .{ .kind = .command, .header = command(gpu.pm4.draw_index_auto, 2), .opcode = gpu.pm4.draw_index_auto, .body = &.{ 3, 2 } };

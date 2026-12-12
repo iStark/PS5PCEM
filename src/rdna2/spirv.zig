@@ -469,6 +469,8 @@ pub const Options = struct {
     /// Converts a guest -W..W position export to Vulkan's 0..W clip-depth
     /// convention. Leave clear when PA_CL_CLIP_CNTL selects DX clip space.
     convert_negative_one_to_one_depth: bool = false,
+    /// Negate clip-space Y when the host viewport has the opposite Y axis.
+    flip_vertex_y: bool = false,
     /// Apply viewport Z in the VS while keeping the original homogeneous
     /// near/far planes as ClipDistance. The host must disable fixed Z clipping
     /// and provide the guest's per-pixel depth clamp separately.
@@ -1100,6 +1102,7 @@ const Builder = struct {
     tess_coord_input: u32 = 0,
     patch_id_input: u32 = 0,
     convert_negative_one_to_one_depth: bool,
+    flip_vertex_y: bool,
     vertex_depth_transform: ?VertexDepthTransform,
     depth_clip_output: u32 = 0,
     vertex_index_input: u32 = 0,
@@ -1281,6 +1284,7 @@ const Builder = struct {
     used_dispatcher: bool = false,
 
     fn init(allocator: std.mem.Allocator, options: Options) Error!Builder {
+        if (options.flip_vertex_y and options.stage != .vertex) return Error.InvalidStageInterface;
         if (options.vertex_depth_transform) |transform| {
             if (options.stage != .vertex or options.convert_negative_one_to_one_depth or options.clip_zero_position or
                 !std.math.isFinite(transform.scale) or !std.math.isFinite(transform.offset)) return Error.InvalidStageInterface;
@@ -1299,6 +1303,7 @@ const Builder = struct {
             .vertex_index_vgpr = options.vertex_index_vgpr,
             .tessellation_inputs = options.tessellation_inputs,
             .convert_negative_one_to_one_depth = options.convert_negative_one_to_one_depth,
+            .flip_vertex_y = options.flip_vertex_y,
             .vertex_depth_transform = options.vertex_depth_transform,
             .color_export_mappings = options.color_export_mappings,
             .color_export_types = options.color_export_types,
@@ -6117,6 +6122,7 @@ const Builder = struct {
             out_z = converted;
         }
         var components = [4]u32{ x, y, out_z, out_w };
+        if (is_position and self.flip_vertex_y) components[1] = try self.floatNegateValue(y);
         if (self.stage == .fragment and inst.export_target < self.color_export_mappings.len) {
             components = remapColorExportComponents(
                 components,
@@ -15250,6 +15256,16 @@ test "vertex system value and position export lower to a stage interface" {
     try std.testing.expect(containsOpcode(module.words, 112)); // OpConvertUToF
     try std.testing.expect(containsOpcode(module.words, 80)); // OpCompositeConstruct
     try std.testing.expect(containsOpcode(module.words, 62)); // OpStore Position
+
+    var flipped = try translate(std.testing.allocator, &program, .{
+        .stage = .vertex,
+        .vertex_index_vgpr = 0,
+        .flip_vertex_y = true,
+    });
+    defer flipped.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 0), countOpcode(module.words, 127));
+    try std.testing.expectEqual(@as(usize, 1), countOpcode(flipped.words, 127)); // OpFNegate
+    try std.testing.expectError(error.InvalidStageInterface, translate(std.testing.allocator, &program, .{ .stage = .fragment, .flip_vertex_y = true }));
 
     var converted = try translate(std.testing.allocator, &program, .{
         .stage = .vertex,
