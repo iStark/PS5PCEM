@@ -23,6 +23,7 @@ supplied locally and is not included in this repository.
 
 | Title | Status | Notes |
 |---|---|---|
+| **Record of Lodoss War -Deedlit in Wonder Labyrinth-**<br><img src="images/record-of-lodoss-war-vulkan-2026-12-13.jpg" width="240" alt="Deedlit jumping beside the glowing save statue in Stage 1"> | **Playable · Completable** | **December 13, 2026 · PPSA05347 v01.000.001 · Vulkan**. The project maintainer assigned this grade. After the audio startup fix, all eight launches reached the first frame in **1.46–1.92 seconds**. Loading Stage 1, movement, jumping and sword attacks were verified. [Test and gameplay screenshot](#record-of-lodoss-war-vulkan-gameplay) |
 | **Severed Steel**<br><img src="images/severed-steel-vulkan-2026-12-13.jpg" width="240" alt="Severed Steel jump tutorial with a blue stripe on the climbable wall"> | **Playable · Completable** | **December 13, 2026 · PPSA05106 v01.000.000 · Vulkan**. The project maintainer assigned this grade. The [development build](https://github.com/iStark/PS5PCEM/commit/850959cf70c7b9be7c04239e22fc963f4c1bab44) averaged **21.55 FPS** in the jump tutorial, up from 11.00 FPS in the same scene. This run used `-noraytracing` and covered one scene. [Benchmark and screenshot](#severed-steel-vulkan-gameplay) · [Earlier fixes and workaround](development/severed-steel-startup-2026-10-21.md) |
 | **ASTRO BOT**<br><img src="images/astro-bot-dcc-movement-2026-11-01.png" width="240" alt="ASTRO at the first movement tutorial after the scene-blur correction"> | **In-game · graphics improved · low FPS** | **November 1, 2026, PPSA21564 v01.018.000, development build, Vulkan:** scene-wide crash-site blur is fixed by preserving compute-written HDR contents across stale DCC clears, together with the preceding blend-constant correction. The maintainer also reports the fix visible in the game window. After DualSense wake-up, the first movement tutorial measures **5.33 FPS** (160 flips/presents in 30.000633 s), with a fixed camera and idle scene animations. This is not a paired speedup or a new movement-input test. Earlier character control was verified. A same-process DCC on/off/on comparison visibly restores, loses and restores sharpness at the wake-up prompt. **606 GPU/Vulkan tests and 18 native GPU cases pass**. The latest profile has no rejected draws/dispatches or unsupported compute, but **12 unresolved storage bindings** and **234.6 MiB/frame readbacks** remain. Later levels and completion remain unverified. [Gameplay/tutorial capture and measurement](development/astro-bot-compute-dcc-2026-11-01.md#movement-tutorial-follow-up) · [Before/after comparison](development/astro-bot-compute-dcc-2026-11-01.md#live-visual-comparison) |
 | **Goat Simulator 3**<br><img src="images/goat-simulator-3-gameplay-2026-10-13.jpg" width="240" alt="Goat Simulator 3 controllable farm scene and HUD rendered upside down"> | **In-game · inverted image · low FPS** | **October 13, 2026, PPSA04158 v01.000.000:** the full installation and existing runner reach the farm after a long new-world load and cart introduction. Keyboard movement is verified; the compass and Goat Castle objective render. **1.8 FPS median (1.7–1.8)** from 30 stationary window-counter readings over 30.011 seconds. The scene/HUD remain inverted after closing pause; repeated menu subframes, shading artifacts, unsupported 3D storage images and unresolved bindings remain. Save files are created; reload, audio quality, multiplayer and completion are unverified. Development build, RTX 3070 Ti, 1080p output, internal targets up to 3200×1800. [Gameplay capture and report](development/goat-simulator-3-gameplay-2026-10-13.md) |
@@ -419,6 +420,25 @@ check only, with game execution and compatibility untested.
 [Failure, fix and validation](development/gta3-pkg-extraction-2026-10-02.md).
 
 ## Screenshots
+
+### Record of Lodoss War Vulkan gameplay
+
+![Deedlit jumping beside the save statue in the first area of Wonder Labyrinth](images/record-of-lodoss-war-vulkan-2026-12-13.jpg)
+
+*December 13, 2026 · Windows · GeForce RTX 3070 Ti · Vulkan · 1080p output · Speed preset · no frame limit.*
+
+The YoYo runner could stall after opening its fourth audio stream. The mixer
+repeatedly reacquired a mutex while the game thread waited to draw the first
+frame. The development build gives waiting threads priority for this title
+and keeps nested default locks held until the matching final unlock.
+
+In two timed attempts the old build produced no frame within 15 seconds.
+The updated runner logged its first GPU frame **1.46–1.92 seconds** after
+process launch across eight attempts. These timings measure startup only.
+We loaded Stage 1 from the title menu, moved in both directions, jumped and
+attacked with the sword. The game also displayed its save confirmation at
+the statue. This check covered the opening area. The maintainer supplied
+the completion rating.
 
 ### Severed Steel Vulkan gameplay
 

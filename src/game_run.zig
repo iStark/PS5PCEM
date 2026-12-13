@@ -585,6 +585,11 @@ fn run(init: std.process.Init) !bool {
         readTitleIdentifier(io, directory, &title_identifier_storage) orelse ""
     else
         "";
+    // Deedlit's YoYo runner nests default locks in its allocator and holds
+    // another across audio output. Give the waiting game thread a turn
+    // before the mixer can start its next blocking submission.
+    emu.sync_manager.recursive_default_handoff = std.ascii.eqlIgnoreCase(title_identifier, "PPSA05347");
+
     // Demon's Souls ships link-time driver shadows its bundled initializer
     // cannot satisfy; route it to the live firmware path instead. See
     // ModuleGraphOptions.ignore_bundled_drivers: big, per-title, deliberate.

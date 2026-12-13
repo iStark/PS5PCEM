@@ -78,9 +78,25 @@ const Mutex = struct {
     kind: i32 = 1,
     protocol: i32 = 0,
     waiters: usize = 0,
+    // Subset of waiters reserving the mutex while asleep on a condition.
+    cond_waiters: usize = 0,
+    prefer_waiters: bool = false,
     sequence: u64 = 1,
     origin: MutexOrigin = .static_zero,
     reported_self_lock: bool = false,
+
+    fn canAcquire(self: *const Mutex, registered: bool) bool {
+        return self.owner == 0 and
+            (!self.prefer_waiters or registered or self.waiters == self.cond_waiters);
+    }
+
+    fn wakeCount(self: *const Mutex) usize {
+        if (self.waiters == self.cond_waiters) return 0;
+        // A new caller can park on the new sequence between release and
+        // wake. It cannot consume the old waiter's notification, so wake
+        // all contenders for a handoff and let the state lock pick one.
+        return if (self.prefer_waiters) std.math.maxInt(usize) else 1;
+    }
 };
 
 const MutexAttr = struct {
@@ -182,6 +198,7 @@ pub const Error = error{
 
 pub const Manager = struct {
     allocator: std.mem.Allocator = undefined,
+    recursive_default_handoff: bool = false,
     mutexes: std.ArrayList(*Mutex) = .empty,
     mutex_attrs: std.ArrayList(*MutexAttr) = .empty,
     conditions: std.ArrayList(*Cond) = .empty,
@@ -241,6 +258,9 @@ pub const Manager = struct {
         if (attr) |value| {
             object.kind = value.kind;
             object.protocol = value.protocol;
+        } else if (self.recursive_default_handoff and origin == .explicit_default) {
+            object.kind = 2;
+            object.prefer_waiters = true;
         }
         errdefer self.allocator.destroy(object);
         try self.mutexes.append(self.allocator, object);
@@ -782,7 +802,7 @@ fn mutexLockCore(
     var registered_waiter = false;
 
     while (true) {
-        if (object.owner == 0) {
+        if (object.canAcquire(registered_waiter)) {
             object.owner = thread_id;
             object.recursion = 1;
             if (registered_waiter) object.waiters -= 1;
@@ -874,9 +894,9 @@ fn mutexUnlockCore(outer: ?*MutexHandle) Error!void {
     object.owner = 0;
     object.recursion = 0;
     const sequence = advanceSequence(&object.sequence);
-    const wake = object.waiters != 0;
+    const wake = object.wakeCount();
     object.state_lock.unlock();
-    if (wake) threading.wakeWaiters(@intFromPtr(object), sequence, 1);
+    if (wake != 0) threading.wakeWaiters(@intFromPtr(object), sequence, wake);
 }
 
 pub fn scePthreadMutexInit(
@@ -1059,8 +1079,9 @@ fn readCondAttr(raw: ?*const CondAttrHandle) ?CondAttr {
 }
 
 fn reacquireMutexAfterCond(object: *Mutex, thread_id: u64, recursion: u32) Error!void {
+    object.state_lock.lock();
+    object.cond_waiters -= 1;
     while (true) {
-        object.state_lock.lock();
         if (object.owner == 0) {
             object.owner = thread_id;
             object.recursion = recursion;
@@ -1075,14 +1096,12 @@ fn reacquireMutexAfterCond(object: *Mutex, thread_id: u64, recursion: u32) Error
             .observed_sequence = sequence,
         }) catch |err| {
             object.state_lock.lock();
-            if (object.sequence != sequence) {
-                object.state_lock.unlock();
-                continue;
-            }
+            if (object.sequence != sequence) continue;
             object.waiters -= 1;
             object.state_lock.unlock();
             return err;
         };
+        object.state_lock.lock();
     }
 }
 
@@ -1100,7 +1119,7 @@ fn condWaitCore(
     const cond = pair.cond;
     const mutex = pair.mutex;
 
-    if (mutex.owner == 0 and mutex.recursion == 0) {
+    if (mutex.canAcquire(false) and mutex.recursion == 0) {
         // Gen5 libkernel may acquire the uncontended mutex word entirely in
         // guest code.  No HLE lock call then exists to establish host-side
         // ownership, but cond_wait still has to perform its atomic
@@ -1127,13 +1146,14 @@ fn condWaitCore(
     // This reservation prevents mutex destruction while the condition waiter
     // is between the atomic unlock and mandatory reacquisition.
     mutex.waiters += 1;
+    mutex.cond_waiters += 1;
     mutex.owner = 0;
     mutex.recursion = 0;
     const mutex_sequence = advanceSequence(&mutex.sequence);
-    const wake_mutex = mutex.waiters > 1;
+    const wake_mutex = mutex.wakeCount();
     mutex.state_lock.unlock();
     cond.state_lock.unlock();
-    if (wake_mutex) threading.wakeWaiters(@intFromPtr(mutex), mutex_sequence, 1);
+    if (wake_mutex != 0) threading.wakeWaiters(@intFromPtr(mutex), mutex_sequence, wake_mutex);
 
     var timed_out = false;
     var wait_failure: ?threading.Error = null;
@@ -2017,6 +2037,64 @@ test "default blocking self-lock does not accumulate recursion" {
     try testing.expectEqual(errno.ok, scePthreadMutexLock(&mutex));
     try testing.expectEqual(errno.ok, scePthreadMutexUnlock(&mutex));
     try testing.expectEqual(errno.ok, scePthreadMutexDestroy(&mutex));
+}
+
+test "recursive default mutex hands off to a blocked caller but not a sleeping condition waiter" {
+    var context = TestContext{};
+    try context.init();
+    defer context.deinit();
+    context.sync_manager.recursive_default_handoff = true;
+    const threads = &context.thread_manager;
+    const game = try threads.prepareInitialThread("game");
+    defer threads.releaseInitialThread(game.handle) catch {};
+    const mixer = try threads.prepareInitialThread("mixer");
+    defer threads.releaseInitialThread(mixer.handle) catch {};
+    defer threads.leave();
+
+    // Run the mixer's unlock/relock in the exact interval between the game
+    // registering its wait and resuming, without relying on host scheduling.
+    const Interleave = struct {
+        threads: *threading.Manager,
+        mixer: threading.ThreadHandle,
+        game: threading.ThreadHandle,
+        mutex: *MutexHandle,
+        attempt: ?i32 = null,
+
+        fn wait(raw: ?*anyopaque, request: threading.WaitRequest) threading.BackendError!threading.WaitResult {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (self.attempt != null) return error.WaitFailed;
+            self.threads.enter(self.mixer) catch return error.WaitFailed;
+            defer self.threads.enter(self.game) catch unreachable;
+            if (request.key == @intFromPtr(self.mutex.*.?) and pthread_mutex_unlock(self.mutex) != errno.ok)
+                return error.WaitFailed;
+            self.attempt = pthread_mutex_trylock(self.mutex);
+            if (self.attempt.? == errno.ok and pthread_mutex_unlock(self.mutex) != errno.ok)
+                return error.WaitFailed;
+            return .awoken;
+        }
+    };
+
+    var mutex: MutexHandle = null;
+    var backend = Interleave{ .threads = threads, .game = game.handle, .mixer = mixer.handle, .mutex = &mutex };
+    threads.setBackend(.{ .context = &backend, .start_fn = &TestWaitBackend.start, .wait_fn = &Interleave.wait });
+    try threads.enter(mixer.handle);
+    try testing.expectEqual(errno.ok, pthread_mutex_init(&mutex, null));
+    try testing.expectEqual(errno.ok, pthread_mutex_lock(&mutex));
+    try threads.enter(game.handle);
+    try testing.expectEqual(errno.ok, pthread_mutex_lock(&mutex));
+    try testing.expectEqual(Posix.ebusy, backend.attempt.?);
+    try testing.expectEqual(errno.ok, pthread_mutex_lock(&mutex));
+    try testing.expectEqual(@as(u32, 2), mutex.?.recursion);
+
+    var cond: CondHandle = null;
+    backend.attempt = null;
+    try testing.expectEqual(errno.ok, pthread_cond_wait(&cond, &mutex));
+    try testing.expectEqual(errno.ok, backend.attempt.?);
+    try testing.expectEqual(@as(u32, 2), mutex.?.recursion);
+    try testing.expectEqual(errno.ok, pthread_mutex_unlock(&mutex));
+    try testing.expectEqual(errno.ok, pthread_mutex_unlock(&mutex));
+    try testing.expectEqual(errno.ok, pthread_cond_destroy(&cond));
+    try testing.expectEqual(errno.ok, pthread_mutex_destroy(&mutex));
 }
 
 test "explicit error-checking mutex remains strict on self lock" {
