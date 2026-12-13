@@ -8400,8 +8400,7 @@ fn runTransientStorageProbe(allocator: std.mem.Allocator, timeline: bool) !void 
     // The raw SPIR-V probe entry point has no guest write metadata. Supply
     // the same conservative dirty range the normal RDNA2 dispatch records.
     for (renderer.guest_buffers.items) |*entry| if (entry.guest_address == source - 4) {
-        entry.gpu_dirty = true;
-        entry.pending_writes = .{ .whole = true };
+        renderer.markGuestBufferWritten(entry);
         entry.last_gpu_use = renderer.submitted_tick;
     };
     for (0..8) |i| _ = try renderer.stageGuestStorageBufferAt(@intCast(i + 2), 0x2000 + i * 0x100, 16);
@@ -11594,7 +11593,7 @@ fn runBufferCacheBudgetProbe(allocator: std.mem.Allocator) !void {
             _ = try renderer.dispatchSpirv(module.words, .{ 1, 1, 1 });
             for (renderer.guest_buffers.items) |*entry|
                 if (entry.guest_address == 0x2000) {
-                    entry.gpu_dirty = true;
+                    renderer.markGuestBufferWritten(entry);
                 };
             renderer.current_descriptor_slot = 1;
             renderer.descriptor_set = renderer.descriptor_sets[1];

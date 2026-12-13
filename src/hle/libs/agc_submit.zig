@@ -117,6 +117,47 @@ var submission_alias_lock = ExecutionLock{};
 var submission_aliases: [maximum_submission_aliases]SubmissionAlias =
     [_]SubmissionAlias{.{}} ** maximum_submission_aliases;
 var next_submission_alias: usize = 0;
+// Narrow writes usually target labels outside the submitted command arenas.
+// Count protected header pages under submission_alias_lock. Hash collisions
+// only prompt the original newest-first search, including payload overrides.
+const HeaderPages = struct {
+    counts: [1024]u16 = @splat(0),
+
+    fn slot(address: u64) usize {
+        return (address >> 12) & 1023;
+    }
+
+    fn update(self: *HeaderPages, entry: SubmissionAlias, add: bool) void {
+        if (!entry.protect_header or entry.byte_length == 0 or entry.cpu_address < submission_allocation_header_bytes) return;
+        const first = slot(entry.cpu_address - submission_allocation_header_bytes);
+        const last = slot(entry.cpu_address - 1);
+        for ([_]usize{ first, last }) |index| {
+            if (add) self.counts[index] += 1 else self.counts[index] -= 1;
+            if (first == last) break;
+        }
+    }
+
+    fn mayOverlap(self: *const HeaderPages, address: u64, end: u64) bool {
+        return end - address > 4096 or self.counts[slot(address)] != 0 or self.counts[slot(end - 1)] != 0;
+    }
+};
+var submission_header_pages: HeaderPages = .{};
+
+test "submission header pages retain crossing headers and shared slots until eviction" {
+    var pages: HeaderPages = .{};
+    const crossing = SubmissionAlias{ .cpu_address = 0x2008, .byte_length = 4 };
+    const same_slot = SubmissionAlias{ .cpu_address = 0x402020, .byte_length = 4 };
+    pages.update(crossing, true);
+    try std.testing.expect(pages.mayOverlap(0x1ff8, 0x1ffc));
+    try std.testing.expect(pages.mayOverlap(0x2000, 0x2004));
+    try std.testing.expect(!pages.mayOverlap(0x5000, 0x5004));
+    pages.update(same_slot, true);
+    pages.update(crossing, false);
+    try std.testing.expect(pages.mayOverlap(0x401fff, 0x402002));
+    try std.testing.expect(!pages.mayOverlap(0x1ff8, 0x1ffc));
+    pages.update(same_slot, false);
+    try std.testing.expect(!pages.mayOverlap(0x402010, 0x402014));
+}
 
 const PendingGraphicsSegment = struct {
     start: u64 = 0,
@@ -996,11 +1037,14 @@ fn rememberSubmissionRange(stream: []const u32, protect_header: bool) void {
 
     submission_alias_lock.lock();
     defer submission_alias_lock.unlock();
-    submission_aliases[next_submission_alias] = .{
+    const entry = &submission_aliases[next_submission_alias];
+    submission_header_pages.update(entry.*, false);
+    entry.* = .{
         .cpu_address = cpu_address,
         .byte_length = bytes.len,
         .protect_header = protect_header,
     };
+    submission_header_pages.update(entry.*, true);
     next_submission_alias = (next_submission_alias + 1) % submission_aliases.len;
 }
 
@@ -1060,6 +1104,7 @@ fn findSubmissionHeaderCollision(address: u64, byte_length: usize) ?SubmissionHe
 
     submission_alias_lock.lock();
     defer submission_alias_lock.unlock();
+    if (!submission_header_pages.mayOverlap(address, write_end)) return null;
     var age: usize = 0;
     while (age < submission_aliases.len) : (age += 1) {
         const index = (next_submission_alias + submission_aliases.len - 1 - age) %
@@ -1146,6 +1191,19 @@ pub fn canBatchGuestCopy(context: ?*anyopaque, source: u64, destination: u64, si
     return ordinary and !submission_scheduler.overlapsActiveSnapshot(destination, size);
 }
 
+/// WRITE_DATA may publish a contiguous packet only to one ordinary mapping.
+/// Compact labels, command payloads and allocation headers keep word writes.
+pub fn canBatchGuestWrite(context: ?*anyopaque, destination: u64, size: usize) bool {
+    const space = addressSpaceFromContext(context) orelse return false;
+    if (size == 0) return false;
+    const mapping = space.query(destination, false) orelse return false;
+    if (mapping.kind == .reserved or !mapping.protection.write or size > mapping.end() - destination) return false;
+    submission_alias_lock.lock();
+    const ordinary = copyAvoidsSubmissionRanges(destination, destination, size, &submission_aliases);
+    submission_alias_lock.unlock();
+    return ordinary and !submission_scheduler.overlapsActiveSnapshot(destination, size);
+}
+
 fn copyAvoidsSubmissionRanges(source: u64, destination: u64, size: usize, aliases: []const SubmissionAlias) bool {
     const source_end = std.math.add(u64, source, size) catch return false;
     const destination_end = std.math.add(u64, destination, size) catch return false;
@@ -1189,6 +1247,10 @@ test "batched guest copies require disjoint physical backing and ordinary buffer
     try testing.expect(!canBatchGuestCopy(&space, base, base + page, page + 4));
     const arena: [*]const u32 = @ptrFromInt(base + page + 32);
     rememberSubmissionAlias(arena[0..16]);
+    try testing.expect(!canBatchGuestWrite(&space, base + page + 16, 16));
+    try testing.expect(!canBatchGuestWrite(&space, base + page + 32, 64));
+    try testing.expect(!canBatchGuestWrite(&space, base + 2 * page - 4, 8));
+    try testing.expect(canBatchGuestWrite(&space, base + page + 128, 64));
     try testing.expect(!canBatchGuestCopy(&space, base, base + page + 16, 64));
     try testing.expect(!canBatchGuestCopy(&space, base + page + 32, base, 64));
     try testing.expect(canBatchGuestCopy(&space, base, base + page + 128, 64));
@@ -1306,6 +1368,29 @@ fn copyChangedGuestBytesSerial(space: ?*guest_address_space.AddressSpace, destin
         @memcpy(destination[start..], source[start..]);
     }
     return unchanged;
+}
+
+test "clear tracking excludes aliased backing and advances on a guest write" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    reset();
+    defer reset();
+    const size = 8 * guest_address_space.page_size;
+    const base = guest_address_space.user.start;
+    var space = try guest_address_space.AddressSpace.initWithDirectMemory(testing.allocator, size);
+    defer space.deinit();
+    memory.attachAddressSpace(&space);
+    defer memory.attachAddressSpace(null);
+    try space.mapFixed(base, size, .read_write, .direct_memory, 0);
+    try testing.expectEqual(0, trackClearDestination(&space, base, size));
+    space.enableGpuMemoryTracking();
+    const before = trackClearDestination(&space, base, size);
+    try testing.expect(before != 0);
+    try testing.expectEqual(before, trackClearDestination(&space, base, size));
+    try testing.expect(writeGuestMemory(&space, base + size - 4, &.{ 1, 2, 3, 4 }));
+    const after = trackClearDestination(&space, base, size);
+    try testing.expect(after != 0 and after != before);
+    try space.mapFixed(base + size, size, .read_write, .direct_memory, 0);
+    try testing.expectEqual(0, trackClearDestination(&space, base, size));
 }
 
 test "GPU callback publication keeps watches with aliases and retains copy fallback" {
@@ -1515,6 +1600,13 @@ fn writeGuestMemoryWithPattern(context: ?*anyopaque, address: u64, bytes: []cons
     mirrorLabelWrite(address, bytes);
     if (resolved != address) mirrorLabelWrite(resolved, bytes);
     return true;
+}
+
+/// Only ordinary, alias-free allocations can retain a previous CPU clear.
+/// A repeated clear must still publish labels and active command snapshots.
+pub fn trackClearDestination(context: ?*anyopaque, address: u64, size: usize) u64 {
+    if (!canBatchGuestWrite(context, address, size)) return 0;
+    return trackSnapshotRead(context, address, size);
 }
 
 pub fn trackGpuRead(context: ?*anyopaque, address: u64, size: usize) u64 {
@@ -2575,6 +2667,7 @@ pub fn reset() void {
     unsafe_island_reports = 0;
     submission_alias_lock.lock();
     submission_aliases = [_]SubmissionAlias{.{}} ** submission_aliases.len;
+    submission_header_pages = .{};
     next_submission_alias = 0;
     submission_alias_lock.unlock();
     pending_graphics_lock.lock();

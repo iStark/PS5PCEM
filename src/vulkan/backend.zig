@@ -635,6 +635,12 @@ pub const GuestMemory = struct {
     /// Proves that bulk read/write callbacks preserve individual word-copy
     /// effects for this ordinary range (no control labels or backing alias).
     can_batch_copy: ?*const fn (?*anyopaque, u64, u64, usize) bool = null,
+    /// True only when a packet may replace the individual word writes
+    /// without losing guest label, header or command snapshot handling.
+    can_batch_write: ?*const fn (?*anyopaque, u64, usize) bool = null,
+    /// Stable only while the same writable, unaliased backing is tracked.
+    /// Zero forces full publication, including any guest side effects.
+    clear_generation: ?*const fn (?*anyopaque, u64, usize) u64 = null,
     /// Arms write tracking for the guest pages backing this GPU read and
     /// returns their combined generation. A later CPU/native write changes
     /// the generation before making the page writable again.
@@ -1909,6 +1915,74 @@ const DeferredRelease = struct {
             // entry exists only to deliver the interrupt in stream order.
             else => 0,
         };
+    }
+};
+
+// A batch contains at most 256 labels. Track the 256-byte regions they
+// touch to reject unrelated shader reads without walking the entire FIFO.
+// Collisions and retired entries only cause an extra exact lookup.
+const ReleaseRegions = struct {
+    bits: std.StaticBitSet(4096) = .initEmpty(),
+
+    fn slot(address: u64) usize {
+        return (address >> 8) & 4095;
+    }
+
+    fn include(self: *ReleaseRegions, entry: DeferredRelease) void {
+        const size = entry.size();
+        if (size == 0) return;
+        std.debug.assert(size <= 256);
+        const address = entry.release.address;
+        self.bits.set(slot(address));
+        self.bits.set(slot(address +| (size - 1)));
+    }
+
+    fn mayOverlap(self: *const ReleaseRegions, address: u64, size: usize) bool {
+        if (size == 0) return false;
+        return size > 256 or self.bits.isSet(slot(address)) or self.bits.isSet(slot(address +| (size - 1)));
+    }
+};
+
+test "deferred release regions include crossing writes and the final query counter" {
+    var regions: ReleaseRegions = .{};
+    var entry = DeferredRelease{ .tick = 1, .release = std.mem.zeroes(gpu.state.ReleaseMem) };
+    entry.release.address = 0x10fc;
+    entry.release.data_selection = 2;
+    regions.include(entry);
+    try std.testing.expect(regions.mayOverlap(0x10fc, 4));
+    try std.testing.expect(regions.mayOverlap(0x1100, 4));
+    try std.testing.expect(!regions.mayOverlap(0x1400, 4));
+    entry.release.address = 0x14f8;
+    entry.query_counters = true;
+    regions.include(entry);
+    try std.testing.expect(regions.mayOverlap(0x13ff, 256));
+    try std.testing.expect(regions.mayOverlap(0x15ef, 1));
+    try std.testing.expect(regions.mayOverlap(0, 0x2000));
+}
+
+// Reject small index and scalar reads outside every outstanding GPU write
+// before constructing an 8192-slot buffer iterator. Fold 64 KiB pages onto
+// a 512 MiB window. Collisions and retired writers only add exact lookups.
+const BufferWritePages = struct {
+    const page_size = 64 * 1024;
+    const page_count = 8192;
+    pages: std.StaticBitSet(page_count) = .initEmpty(),
+
+    fn include(self: *BufferWritePages, address: u64, size: u64) void {
+        if (size == 0) return;
+        const first = address / page_size;
+        const last = (address +| (size - 1)) / page_size;
+        const start = first % page_count;
+        const count = @min(page_count, last - first + 1);
+        const end = start + count;
+        self.pages.setRangeValue(.{ .start = start, .end = @min(end, page_count) }, true);
+        if (end > page_count) self.pages.setRangeValue(.{ .start = 0, .end = end - page_count }, true);
+    }
+
+    fn mayOverlap(self: *const BufferWritePages, address: u64, size: usize) bool {
+        if (size == 0) return false;
+        return size > page_size or self.pages.isSet(address / page_size % page_count) or
+            self.pages.isSet((address +| (size - 1)) / page_size % page_count);
     }
 };
 
@@ -3738,6 +3812,8 @@ const FrameProfile = struct {
     storage_commit_ns: u64 = 0,
     storage_commit_lookups: u64 = 0,
     command_buffer_write_ns: u64 = 0,
+    command_buffer_batched_words: u64 = 0,
+    repeated_clear_bytes: u64 = 0,
     command_buffer_write_checks: u64 = 0,
     command_buffer_write_overlaps: u64 = 0,
     command_buffer_write_drains: u64 = 0,
@@ -6800,6 +6876,7 @@ pub const Renderer = struct {
     // Conservative candidates for every unpublished buffer write, including
     // large outputs. Clean/replaced slots are pruned when queried.
     completion_buffer_slots: std.StaticBitSet(maximum_retained_buffer_entries) = .initEmpty(),
+    buffer_write_pages: BufferWritePages = .{},
     completion_buffer_candidates: u64 = 0,
     deferred_shader_metadata_bounds_enabled: bool = true,
     depth_transfer_enabled: bool,
@@ -7015,6 +7092,7 @@ pub const Renderer = struct {
     deferred_release_observer: ?*const fn (gpu.state.ReleaseMem) void = null,
     deferred_internal_release_count: usize = 0,
     deferred_internal_releases: [256]DeferredRelease = undefined,
+    deferred_release_regions: ReleaseRegions = .{},
     publishing_internal_release: bool = false,
     internal_releases_deferred: u64 = 0,
     wait_callbacks: u64 = 0,
@@ -7052,6 +7130,7 @@ pub const Renderer = struct {
     emulated_gds_dispatches: u64 = 0,
     emulated_buffer_clear_dispatches: u64 = 0,
     emulated_image_store_dispatches: u64 = 0,
+    clear_history: ImageClearHistory = .{},
     emulated_image_copy_dispatches: u64 = 0,
     video_surface_addresses: [8]u64 = @splat(0),
     video_surface_count: usize = 0,
@@ -10409,7 +10488,13 @@ pub const Renderer = struct {
         // Publish the producing view before bounds analysis or CPU index upload.
         const end = std.math.add(u64, address, size) catch return Error.GuestBufferTooLarge;
         if (self.guest_buffers.items.len == 0) return;
+        if (@atomicLoad(bool, &indexed_completion_buffers, .monotonic) and !self.buffer_write_pages.mayOverlap(address, size)) return;
         var candidates = self.bufferAliasCandidates(address, size);
+        // Every GPU writer enters the completion set before another command
+        // can read it. Filter clean slots before touching the large buffer
+        // records, then check the remaining dirty spans in cache order.
+        if (candidates.linear_end == 0 and @atomicLoad(bool, &indexed_completion_buffers, .monotonic))
+            candidates.remaining.setIntersection(self.completion_buffer_slots);
         while (candidates.next()) |index| {
             const entry = &self.guest_buffers.items[index];
             if (!bufferPendingWriteOverlaps(entry, address, size)) continue;
@@ -10587,7 +10672,8 @@ pub const Renderer = struct {
         const overlaps_metadata = address < self.deferred_shader_metadata_end and
             address +| bytes.len > self.deferred_shader_metadata_start;
         if (self.defer_small_storage_writes_enabled and bytes.len != 0 and
-            (!self.deferred_shader_metadata_bounds_enabled or overlaps_metadata))
+            (!self.deferred_shader_metadata_bounds_enabled or
+                (overlaps_metadata and self.buffer_write_pages.mayOverlap(address, bytes.len))))
         {
             // Reuse the exact buffer-range index before walking dirty metadata.
             // A scalar read inside one descriptor must not inspect every small
@@ -13131,8 +13217,9 @@ pub const Renderer = struct {
             depth == subresource.depth_or_layers;
         const clear_range = if (full_clear) try contiguousWholeImageClearRange(subresource) else null;
         if (clear_range) |range| {
-            const bytes = try self.allocator.alloc(u8, range.length);
-            defer self.allocator.free(bytes);
+            var scratch = try self.image_scratch.acquire(self.allocator, range.length);
+            defer scratch.release();
+            const bytes = scratch.bytes;
             fillRepeatedPattern(bytes, texel.bytes[0..texel.length]);
             const write_address = try std.math.add(u64, descriptor.address, range.offset);
             if (!memory.write(memory.context, write_address, bytes)) return Error.GuestMemoryWriteFailed;
@@ -13145,40 +13232,56 @@ pub const Renderer = struct {
             const allocation_bytes = std.math.cast(usize, subresource.required_source_bytes) orelse
                 return Error.GuestBufferTooLarge;
             if (allocation_bytes == 0 or allocation_bytes > maximum_frame_bytes) return null;
-            const allocation = try self.allocator.alloc(u8, allocation_bytes);
-            defer self.allocator.free(allocation);
-            const overwrites_allocation = full_clear and
-                try wholeImageClearCoversAllocation(allocation.len, subresource);
-            if (!overwrites_allocation and
-                !memory.read(memory.context, descriptor.address, allocation))
-            {
-                return Error.GuestMemoryReadFailed;
-            }
+            const generation = if (full_clear and allocation_bytes >= 64 * 1024 and
+                self.imported_allocations.items.len == 0 and memory.clear_generation != null)
+                memory.clear_generation.?(memory.context, descriptor.address, allocation_bytes)
+            else
+                0;
+            clear: {
+                if (generation != 0 and self.clear_history.matches(descriptor, texel, generation)) {
+                    self.frame_profile.repeated_clear_bytes +|= allocation_bytes;
+                    break :clear;
+                }
+                var scratch = try self.image_scratch.acquire(self.allocator, allocation_bytes);
+                defer scratch.release();
+                const allocation = scratch.bytes;
+                const overwrites_allocation = full_clear and
+                    try wholeImageClearCoversAllocation(allocation.len, subresource);
+                if (!overwrites_allocation and
+                    !memory.read(memory.context, descriptor.address, allocation))
+                {
+                    return Error.GuestMemoryReadFailed;
+                }
 
-            const block_clear = full_clear and try fillWholeImageBlocks(
-                allocation,
-                subresource,
-                texel.bytes[0..texel.length],
-            );
-            if (!block_clear) {
-                for (0..depth) |z_index| {
-                    const z: u32 = @intCast(z_index);
-                    for (0..height) |y_index| {
-                        const y: u32 = @intCast(y_index);
-                        for (0..width) |x_index| {
-                            const x: u32 = @intCast(x_index);
-                            const offset_u64 = try subresource.sourceByteOffset(x, y, z, 0);
-                            const offset = std.math.cast(usize, offset_u64) orelse
-                                return Error.GuestBufferTooLarge;
-                            if (offset > allocation.len or texel.length > allocation.len - offset)
-                                return Error.GuestBufferTooLarge;
-                            @memcpy(allocation[offset..][0..texel.length], texel.bytes[0..texel.length]);
+                const block_clear = full_clear and try fillWholeImageBlocks(
+                    allocation,
+                    subresource,
+                    texel.bytes[0..texel.length],
+                );
+                if (!block_clear) {
+                    for (0..depth) |z_index| {
+                        const z: u32 = @intCast(z_index);
+                        for (0..height) |y_index| {
+                            const y: u32 = @intCast(y_index);
+                            for (0..width) |x_index| {
+                                const x: u32 = @intCast(x_index);
+                                const offset_u64 = try subresource.sourceByteOffset(x, y, z, 0);
+                                const offset = std.math.cast(usize, offset_u64) orelse
+                                    return Error.GuestBufferTooLarge;
+                                if (offset > allocation.len or texel.length > allocation.len - offset)
+                                    return Error.GuestBufferTooLarge;
+                                @memcpy(allocation[offset..][0..texel.length], texel.bytes[0..texel.length]);
+                            }
                         }
                     }
                 }
+                if (!memory.write(memory.context, descriptor.address, allocation))
+                    return Error.GuestMemoryWriteFailed;
+                // Only remember a clear when the bytes were already equal. A CPU
+                // write racing publication must not certify a later generation.
+                if (generation != 0 and memory.clear_generation.?(memory.context, descriptor.address, allocation_bytes) == generation)
+                    self.clear_history.remember(descriptor, texel, generation);
             }
-            if (!memory.write(memory.context, descriptor.address, allocation))
-                return Error.GuestMemoryWriteFailed;
             self.invalidateDmaDestination(descriptor.address, allocation_bytes);
         }
         const writes: u64 = @as(u64, width) * height * depth;
@@ -13357,8 +13460,9 @@ pub const Renderer = struct {
         clear: WholeImageClear,
     ) anyerror!u64 {
         if (try contiguousWholeImageClearRange(clear.subresource)) |range| {
-            const bytes = try self.allocator.alloc(u8, range.length);
-            defer self.allocator.free(bytes);
+            var scratch = try self.image_scratch.acquire(self.allocator, range.length);
+            defer scratch.release();
+            const bytes = scratch.bytes;
             fillRepeatedPattern(bytes, clear.texel.bytes[0..clear.texel.length]);
             const write_address = try std.math.add(u64, clear.descriptor.address, range.offset);
             if (!memory.write(memory.context, write_address, bytes)) return Error.GuestMemoryWriteFailed;
@@ -13366,8 +13470,9 @@ pub const Renderer = struct {
             return @as(u64, clear.subresource.width) * clear.subresource.height;
         }
 
-        const allocation = try self.allocator.alloc(u8, clear.allocation_bytes);
-        defer self.allocator.free(allocation);
+        var scratch = try self.image_scratch.acquire(self.allocator, clear.allocation_bytes);
+        defer scratch.release();
+        const allocation = scratch.bytes;
         if (!try wholeImageClearCoversAllocation(allocation.len, clear.subresource) and
             !memory.read(memory.context, clear.descriptor.address, allocation))
         {
@@ -15519,7 +15624,10 @@ pub const Renderer = struct {
         entry.last_written_sequence = self.guest_buffer_sequence;
     }
 
-    fn markGuestBufferWritten(self: *Renderer, entry: *GuestBufferEntry) void {
+    /// Record a whole-buffer GPU write to a live guest_buffers entry.
+    /// Raw SPIR-V callers without RDNA2 metadata must register their outputs
+    /// here too, so both CPU readers and release handling see the producer.
+    pub fn markGuestBufferWritten(self: *Renderer, entry: *GuestBufferEntry) void {
         self.markGuestBufferRangesWritten(entry, &.{ .whole = true }, .{});
     }
 
@@ -15563,6 +15671,7 @@ pub const Renderer = struct {
         entry.content_hash = null;
         const index = (@intFromPtr(entry) - @intFromPtr(self.guest_buffers.items.ptr)) / @sizeOf(GuestBufferEntry);
         self.completion_buffer_slots.set(index);
+        self.buffer_write_pages.include(entry.guest_address, entry.size);
         if (entry.size >= deferred_storage_write_min_bytes) return;
         self.deferred_shader_metadata_slots.set(index);
         self.deferred_shader_metadata_start = @min(self.deferred_shader_metadata_start, entry.guest_address);
@@ -19256,6 +19365,7 @@ pub const Renderer = struct {
 
     fn applyUniformDepthWrite(self: *Renderer, address: u64, bytes: []const u8) anyerror!void {
         for (self.depth_targets.items, 0..) |cached, index| {
+            if (cached.target.address -% address >= bytes.len) continue;
             const size = rawDepthFillBytes(cached.target) orelse continue;
             if (!byteRangeContains(address, bytes.len, cached.target.address, size)) continue;
             const offset: usize = @intCast(cached.target.address - address);
@@ -19268,11 +19378,12 @@ pub const Renderer = struct {
     /// both the next raster pass and sampled-depth consumers see the clear.
     fn applyUniformHtileWrite(self: *Renderer, address: u64, bytes: []const u8) anyerror!void {
         for (self.depth_targets.items, 0..) |cached, index| {
-            const size = uniformHtileBytes(cached.target) orelse continue;
             const metadata = cached.target.descriptor.htile_address;
             if (address > metadata) continue;
             const offset = std.math.cast(usize, metadata - address) orelse continue;
-            if (offset > bytes.len or size > bytes.len - offset) continue;
+            if (offset >= bytes.len) continue;
+            const size = uniformHtileBytes(cached.target) orelse continue;
+            if (size > bytes.len - offset) continue;
             const depth = uniformHtileClear(bytes[offset..][0..size]) orelse continue;
             try self.clearResidentDepth(index, depth);
         }
@@ -19285,6 +19396,7 @@ pub const Renderer = struct {
         for (self.render_targets.items, 0..) |snapshot, index| {
             const target = snapshot.target;
             const descriptor = target.descriptor;
+            if (descriptor.dcc_address -% address >= bytes.len) continue;
             if (!snapshot.initialized or !descriptor.dcc_enabled or descriptor.dcc_address == 0 or
                 descriptor.samples_log2 != 0 or descriptor.fragments_log2 != 0 or
                 address > descriptor.dcc_address) continue;
@@ -29636,13 +29748,12 @@ pub const Renderer = struct {
         // Transfer ownership before submission: even an error after queueing
         // must retain the copy destination until device-idle teardown.
         const release_index = self.deferred_internal_release_count;
-        self.deferred_internal_releases[release_index] = .{
+        self.appendInternalRelease(.{
             .tick = command_buffer_pending_tick,
             .release = std.mem.zeroInit(gpu.state.ReleaseMem, .{ .address = dma.destination_address }),
             .fixed_size = @intCast(dma.byte_count),
             .gds_snapshot = snapshot,
-        };
-        self.deferred_internal_release_count += 1;
+        });
         transferred = true;
         // A later CPU write must also wait for this outstanding GDS reader.
         self.gds_gpu_dirty = true;
@@ -30618,6 +30729,10 @@ pub const Renderer = struct {
         image_view: ?gpu.ImageDescriptor,
     ) (Error || std.mem.Allocator.Error)!void {
         const memory = self.guest_memory orelse return Error.GuestMemoryUnavailable;
+        // Storage images register their entire allocation even with canonical
+        // alias resolution disabled. Index and constant data outside those
+        // bounds cannot need a storage image readback.
+        if (size != 0 and !self.image_aliases.mayOverlap(aliasRange(address, size))) return;
         // A native layout backing can absorb producers at interior addresses.
         // Publish it for such a consumer even when canonical aliases are off.
         // Exact-base views below keep the usual mip-disjointness handling.
@@ -39107,8 +39222,7 @@ pub const Renderer = struct {
         if ((release.interrupt != 0 and !@atomicLoad(bool, &batch_release_interrupts, .monotonic)) or
             (release.data_selection >= 3 and timestamp_query == null))
             try self.finishDrawBatchRecording(false);
-        self.deferred_internal_releases[self.deferred_internal_release_count] = .{ .tick = self.queuedReleaseTick(), .release = release, .timestamp_query = timestamp_query };
-        self.deferred_internal_release_count += 1;
+        self.appendInternalRelease(.{ .tick = self.queuedReleaseTick(), .release = release, .timestamp_query = timestamp_query });
         self.internal_releases_deferred +|= 1;
         try self.publishRetiredInternalReleases();
         return true;
@@ -39144,8 +39258,16 @@ pub const Renderer = struct {
         try self.drainInternalReleases(count);
     }
 
+    fn appendInternalRelease(self: *Renderer, entry: DeferredRelease) void {
+        if (self.deferred_internal_release_count == 0) self.deferred_release_regions = .{};
+        self.deferred_release_regions.include(entry);
+        self.deferred_internal_releases[self.deferred_internal_release_count] = entry;
+        self.deferred_internal_release_count += 1;
+    }
+
     fn drainInternalReleasesForRange(self: *Renderer, address: u64, size: usize) Error!void {
-        if (self.publishing_internal_release) return;
+        if (self.publishing_internal_release or self.deferred_internal_release_count == 0 or
+            !self.deferred_release_regions.mayOverlap(address, size)) return;
         var count: usize = 0;
         for (self.deferred_internal_releases[0..self.deferred_internal_release_count], 0..) |pending, index| {
             if (byteRangesOverlap(address, size, pending.release.address, pending.size())) count = index + 1;
@@ -39176,8 +39298,7 @@ pub const Renderer = struct {
         entry.release.address = address;
         entry.fixed = @splat(0);
         @memcpy(entry.fixed.?[0..bytes.len], bytes);
-        self.deferred_internal_releases[self.deferred_internal_release_count] = entry;
-        self.deferred_internal_release_count += 1;
+        self.appendInternalRelease(entry);
         return true;
     }
 
@@ -39351,6 +39472,7 @@ pub const Renderer = struct {
                 selected.unset(index);
             }
         }
+        if (self.completion_buffer_slots.count() == 0) self.buffer_write_pages = .{};
         return selected;
     }
 
@@ -39544,6 +39666,46 @@ pub const Renderer = struct {
         return true;
     }
 
+    // Test the whole packet once. When no resident resource intersects,
+    // every word would perform the same negative lookups. Keep the scalar
+    // path for labels, partial publications and metadata clear recognition.
+    fn canBatchWriteData(self: *Renderer, address: u64, size: usize) bool {
+        const memory = self.guest_memory orelse return false;
+        const ordinary = memory.can_batch_write orelse return false;
+        if (!self.timeline_scheduler_enabled or self.imported_allocations.items.len != 0 or
+            address % 4 != 0 or size < 16 or size >= 64 * 1024 or address > std.math.maxInt(u64) - size) return false;
+        if (self.deferred_internal_release_count != 0 and self.deferred_release_regions.mayOverlap(address, size)) {
+            for (self.deferred_internal_releases[0..self.deferred_internal_release_count]) |pending| {
+                if (byteRangesOverlap(address, size, pending.release.address, pending.size())) return false;
+            }
+        }
+        if (self.image_aliases.overlapsAny(aliasRange(address, size))) return false;
+        for (self.render_targets.items) |*cached| {
+            const desc = &cached.target.descriptor;
+            if (desc.dcc_enabled and desc.dcc_address -% address < size) return false;
+            if (desc.cmask_fast_clear and !desc.dcc_enabled and desc.cmask_address != 0) {
+                // A metadata base beyond the packet cannot intersect it.
+                // Match prepareCmaskWrite for unsupported layouts, including
+                // render-target swizzles with an unused CMASK binding.
+                if (desc.cmask_address >= address + size) continue;
+                const layout = gpu.CmaskLayout.fromColorTarget(desc.*) catch continue;
+                if (byteRangesOverlap(address, size, desc.cmask_address, layout.required_bytes)) return false;
+            }
+        }
+        for (self.htile_targets.items) |*cached| {
+            if (byteRangesOverlap(address, size, cached.target.htile_address, cached.metadata_bytes)) return false;
+        }
+        for (self.depth_targets.items) |*cached| {
+            if (cached.target.address -% address < size or cached.target.descriptor.htile_address -% address < size) return false;
+        }
+        var candidates = self.bufferAliasCandidates(address, size);
+        while (candidates.next()) |index| {
+            const entry = &self.guest_buffers.items[index];
+            if (byteRangesOverlap(address, size, entry.guest_address, entry.size)) return false;
+        }
+        return ordinary(memory.context, address, size);
+    }
+
     fn dcbWriteData(context: ?*anyopaque, info: gpu.state.WriteData, values: []const u32) bool {
         const self = fromContext(context);
         self.write_data_callbacks += 1;
@@ -39553,6 +39715,15 @@ pub const Renderer = struct {
             info.destination != 4 and info.destination != 5)
         {
             return true;
+        }
+        const payload = std.mem.sliceAsBytes(values);
+        if (builtin.cpu.arch.endian() == .little and info.increment_address and
+            self.canBatchWriteData(info.address, payload.len))
+        {
+            self.frame_profile.command_buffer_batched_words +|= values.len;
+            if (dcbWrite(context, info.address, payload)) return true;
+            self.last_sync_error = Error.GuestMemoryWriteFailed;
+            return false;
         }
         var bytes: [4]u8 = undefined;
         for (values, 0..) |value, index| {
@@ -39874,8 +40045,7 @@ pub const Renderer = struct {
             .query_counters = true,
         };
         pending.release.address = address;
-        self.deferred_internal_releases[self.deferred_internal_release_count] = pending;
-        self.deferred_internal_release_count += 1;
+        self.appendInternalRelease(pending);
         if (self.occlusion_dump_counter == 0) std.debug.print(
             "[vulkan dcb] occlusion queries use conservative visible results (native sample counts unavailable)\n",
             .{},
@@ -40461,8 +40631,10 @@ pub const Renderer = struct {
                 std.debug.print("[gpu buffer waits] flip={d} waits={d} avoided={d}\n", .{ self.flip_callbacks, profile.storage_buffer_waits, profile.storage_buffer_waits_avoided });
             if (profile.storage_commit_lookups != 0)
                 std.debug.print("[gpu buffer lookup] flip={d} commits={d} candidates={d} linear_equivalent={d}\n", .{ self.flip_callbacks, profile.storage_commit_lookups, profile.storage_commit_candidates, profile.storage_commit_linear_steps });
+            if (profile.repeated_clear_bytes != 0)
+                std.debug.print("[gpu repeated clears] flip={d} reused_kib={d}\n", .{ self.flip_callbacks, profile.repeated_clear_bytes / 1024 });
             if (profile.command_buffer_write_checks != 0)
-                std.debug.print("[gpu command writes] flip={d} us={d} checks={d} overlaps={d} overflow_drains={d}\n", .{ self.flip_callbacks, profile.command_buffer_write_ns / std.time.ns_per_us, profile.command_buffer_write_checks, profile.command_buffer_write_overlaps, profile.command_buffer_write_drains });
+                std.debug.print("[gpu command writes] flip={d} us={d} checks={d} overlaps={d} overflow_drains={d} batched_words={d}\n", .{ self.flip_callbacks, profile.command_buffer_write_ns / std.time.ns_per_us, profile.command_buffer_write_checks, profile.command_buffer_write_overlaps, profile.command_buffer_write_drains, profile.command_buffer_batched_words });
             for (profile.wait_sites) |site| {
                 if (site.count == 0) continue;
                 std.debug.print("[gpu wait site] flip={d} caller=0x{x} waits={d} us={d}\n", .{
@@ -42708,6 +42880,32 @@ const PackedImageStoreTexel = struct {
     length: u8,
 };
 
+const ImageClearHistory = struct {
+    const Entry = struct {
+        descriptor: gpu.ImageDescriptor,
+        texel: PackedImageStoreTexel,
+        generation: u64,
+    };
+    entries: [32]Entry = undefined,
+    count: usize = 0,
+    cursor: usize = 0,
+
+    fn matches(self: *const ImageClearHistory, descriptor: gpu.ImageDescriptor, texel: PackedImageStoreTexel, generation: u64) bool {
+        if (generation == 0) return false;
+        for (self.entries[0..self.count]) |*entry| {
+            if (entry.generation == generation and entry.descriptor.address == descriptor.address and
+                std.meta.eql(entry.texel, texel) and std.meta.eql(entry.descriptor, descriptor)) return true;
+        }
+        return false;
+    }
+
+    fn remember(self: *ImageClearHistory, descriptor: gpu.ImageDescriptor, texel: PackedImageStoreTexel, generation: u64) void {
+        self.entries[self.cursor] = .{ .descriptor = descriptor, .texel = texel, .generation = generation };
+        self.cursor = (self.cursor + 1) % self.entries.len;
+        self.count = @min(self.entries.len, self.count + 1);
+    }
+};
+
 const WholeImageClear = struct {
     descriptor: gpu.ImageDescriptor,
     subresource: gpu.TextureSubresourceLayout,
@@ -42718,6 +42916,10 @@ const WholeImageClear = struct {
 fn fillRepeatedPattern(destination: []u8, pattern: []const u8) void {
     std.debug.assert(pattern.len != 0);
     if (destination.len == 0) return;
+    if (std.mem.allEqual(u8, pattern, pattern[0])) {
+        @memset(destination, pattern[0]);
+        return;
+    }
 
     const seed_bytes = @min(destination.len, pattern.len);
     @memcpy(destination[0..seed_bytes], pattern[0..seed_bytes]);
@@ -42819,10 +43021,20 @@ fn fillWholeImageBlocks(
                 swizzle_z,
                 0,
             );
-            for (0..count) |column| {
-                const offset = try std.math.add(usize, block_base, x_offsets[local_x + column] ^ row_xor);
-                if (offset > allocation.len or texel.len > allocation.len - offset) return false;
-                @memcpy(allocation[offset..][0..texel.len], texel);
+            // Select the store width once per edge run. A runtime-length
+            // memcpy here would make a separate call for every edge texel.
+            switch (texel.len) {
+                inline 1, 2, 4, 8, 16 => |n| {
+                    if (block_base > allocation.len or n > allocation.len - block_base) return false;
+                    const block = allocation[block_base..];
+                    const value = texel[0..n].*;
+                    for (x_offsets[local_x..][0..count]) |column| {
+                        const offset = column ^ row_xor;
+                        if (offset > block.len - n) return false;
+                        block[offset..][0..n].* = value;
+                    }
+                },
+                else => return false,
             }
             x += count;
         }
@@ -52592,6 +52804,135 @@ test "whole image clear plans are bounded and reject partial dispatches" {
     try std.testing.expectEqual(@as(u8, 0xaa), allocation[padding_block]);
 }
 
+test "a repeated image clear requires the same tracked mapping, layout and value" {
+    var history = ImageClearHistory{};
+    var desc = std.mem.zeroInit(gpu.ImageDescriptor, .{ .image_type = .color_2d });
+    desc.address = 0x300000;
+    desc.width = 3264;
+    desc.height = 1836;
+    var texel = PackedImageStoreTexel{ .length = 4 };
+    try std.testing.expect(!history.matches(desc, texel, 7));
+    history.remember(desc, texel, 7);
+    try std.testing.expect(history.matches(desc, texel, 7));
+    try std.testing.expect(!history.matches(desc, texel, 0));
+    try std.testing.expect(!history.matches(desc, texel, 8));
+    texel.bytes[3] = 0xff;
+    try std.testing.expect(!history.matches(desc, texel, 7));
+    texel.bytes[3] = 0;
+    desc.width = 3200;
+    try std.testing.expect(!history.matches(desc, texel, 7));
+    desc.width = 3264;
+    desc.address += 0x10000;
+    try std.testing.expect(!history.matches(desc, texel, 7));
+    for (0..history.entries.len) |index| history.remember(desc, texel, index + 10);
+    desc.address -= 0x10000;
+    try std.testing.expect(!history.matches(desc, texel, 7));
+}
+
+test "GPU write page filter preserves both sides of a wrap and wide reads" {
+    var pages = BufferWritePages{};
+    const window = BufferWritePages.page_size * BufferWritePages.page_count;
+    pages.include(window - 4, 8);
+    try std.testing.expect(pages.mayOverlap(window - 4, 1));
+    try std.testing.expect(pages.mayOverlap(window + 3, 1));
+    try std.testing.expect(pages.mayOverlap(window - 65537, 65536));
+    try std.testing.expect(!pages.mayOverlap(window + 65536, 65536));
+    try std.testing.expect(pages.mayOverlap(0, 4));
+    try std.testing.expect(pages.mayOverlap(2 * 65536, window));
+    pages.include(0x70001, window);
+    try std.testing.expectEqual(BufferWritePages.page_count, pages.pages.count());
+}
+
+test "WRITE_DATA batches ordinary packets and retains label ordering and fixed destinations" {
+    if (builtin.cpu.arch.endian() != .little) return error.SkipZigTest;
+    const Memory = struct {
+        bytes: [24]u8 = @splat(0xcc),
+        calls: usize = 0,
+        ordinary: bool = true,
+
+        fn read(_: ?*anyopaque, _: u64, _: []u8) bool {
+            return false;
+        }
+        fn write(ctx: ?*anyopaque, address: u64, bytes: []const u8) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.calls += 1;
+            @memcpy(self.bytes[address - 0x1000 ..][0..bytes.len], bytes);
+            return true;
+        }
+        fn canBatch(ctx: ?*anyopaque, _: u64, _: usize) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            return self.ordinary;
+        }
+    };
+    var mem = Memory{};
+    const renderer = try std.testing.allocator.create(Renderer);
+    defer std.testing.allocator.destroy(renderer);
+    renderer.allocator = std.testing.allocator;
+    renderer.guest_memory = .{ .context = &mem, .read = Memory.read, .write = Memory.write, .can_batch_write = Memory.canBatch };
+    renderer.timeline_scheduler_enabled = true;
+    renderer.imported_allocations = .empty;
+    renderer.render_targets = .empty;
+    renderer.depth_targets = .empty;
+    renderer.htile_targets = .empty;
+    renderer.image_aliases = .{};
+    defer renderer.image_aliases.deinit(std.testing.allocator);
+    renderer.guest_buffers = .empty;
+    renderer.guest_buffer_address_index = .{};
+    renderer.guest_buffer_overlap_index = .{};
+    defer renderer.guest_buffer_overlap_index.deinit();
+    renderer.indexed_buffer_alias_queries = true;
+    renderer.profile_resource_timings = false;
+    renderer.frame_profile = .{};
+    renderer.trace_buffer_size = 0;
+    renderer.write_data_callbacks = 0;
+    renderer.texture_probe_count = 0;
+    renderer.flat_memory_fault_failed = false;
+    renderer.sampled_fault_failed = false;
+    renderer.publishing_internal_release = false;
+    renderer.deferred_internal_release_count = 0;
+    const words = [_]u32{ 0x12345678, 0x11223344, 0, 0xffffffff };
+    var info = std.mem.zeroInit(gpu.state.WriteData, .{ .destination = 1, .increment_address = true, .address = 0x1004, .word_count = words.len });
+    try std.testing.expect(Renderer.dcbWriteData(renderer, info, &words));
+    try std.testing.expectEqual(1, mem.calls);
+    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&words), mem.bytes[4..20]);
+    try std.testing.expectEqual(0xcc, mem.bytes[3]);
+    try std.testing.expectEqual(0xcc, mem.bytes[20]);
+    info.increment_address = false;
+    try std.testing.expect(Renderer.dcbWriteData(renderer, info, &words));
+    try std.testing.expectEqual(5, mem.calls);
+    try std.testing.expectEqual(words[3], std.mem.readInt(u32, mem.bytes[4..8], .little));
+    info.increment_address = true;
+    mem.ordinary = false;
+    try std.testing.expect(Renderer.dcbWriteData(renderer, info, &words));
+    try std.testing.expectEqual(9, mem.calls);
+    mem.ordinary = true;
+    const label = std.mem.zeroInit(gpu.state.ReleaseMem, .{ .address = 0x1010, .data_selection = 1 });
+    renderer.appendInternalRelease(.{ .tick = 1, .release = label });
+    try std.testing.expect(!renderer.canBatchWriteData(info.address, 16));
+    renderer.deferred_internal_release_count = 0;
+    // An unused CMASK register on a color swizzle must not veto an unrelated
+    // packet. A supported layout overlapping the packet must still veto it.
+    var targets: [1]CachedRenderTarget = undefined;
+    const desc = &targets[0].target.descriptor;
+    desc.* = std.mem.zeroes(gpu.resources.ColorTarget);
+    desc.width = 3840;
+    desc.height = 2160;
+    desc.cmask_fast_clear = true;
+    desc.cmask_address = 0x8000;
+    desc.tile_mode = .render_target;
+    renderer.render_targets = .{ .items = &targets, .capacity = 1 };
+    try std.testing.expect(renderer.canBatchWriteData(info.address, 256));
+    desc.tile_mode = .depth;
+    desc.cmask_address = 0x1000;
+    try std.testing.expect(!renderer.canBatchWriteData(info.address, 256));
+    desc.dcc_enabled = true;
+    desc.dcc_address = 0x1008;
+    try std.testing.expect(!renderer.canBatchWriteData(info.address, 256));
+    renderer.render_targets = .empty;
+    _ = try renderer.image_aliases.register(std.testing.allocator, .sampled_image, aliasRange(0x100c, 16), .{ .format = 37, .width = 2, .height = 2 });
+    try std.testing.expect(!renderer.canBatchWriteData(info.address, 16));
+}
+
 test "image clear edges match scalar addresses and preserve padding across tile modes" {
     const modes = [_]gpu.resources.TileMode{
         .standard_256b,      .standard_4kb,  .standard_64kb,
@@ -53207,6 +53548,8 @@ test "completion candidates retain large writers and prune clean slots without s
     renderer.completion_buffer_slots = .initEmpty();
     for ([_]usize{ 1, 2, 4, 7 }) |index| renderer.completion_buffer_slots.set(index);
     renderer.completion_buffer_candidates = 0;
+    renderer.buffer_write_pages = .{};
+    renderer.buffer_write_pages.include(0x10000, buffers[2].size);
     indexed_completion_buffers = true;
     const small = renderer.completionBufferCandidates(false);
     try std.testing.expectEqual(@as(usize, 2), small.count());
@@ -53224,6 +53567,11 @@ test "completion candidates retain large writers and prune clean slots without s
     buffers[1].gpu_dirty = false; // publication or CPU replacement
     try std.testing.expectEqual(@as(usize, 2), renderer.completionBufferCandidates(true).count());
     try std.testing.expect(!renderer.completion_buffer_slots.isSet(1));
+    try std.testing.expect(renderer.buffer_write_pages.mayOverlap(0x20000, 4));
+    buffers[2].gpu_dirty = false;
+    buffers[7].gpu_dirty = false;
+    try std.testing.expectEqual(0, renderer.completionBufferCandidates(true).count());
+    try std.testing.expect(!renderer.buffer_write_pages.mayOverlap(0x20000, 4));
 }
 
 test "NGG analysis cache preserves mapped components layers and rebuilt programs" {

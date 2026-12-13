@@ -969,6 +969,7 @@ fn run(init: std.process.Init) !bool {
     const use_big_helmet_gpu_profile = std.ascii.eqlIgnoreCase(title_identifier, "PPSA19943");
     const use_astro_bot_gpu_profile = std.ascii.eqlIgnoreCase(title_identifier, astro_bot_title_id);
     const use_raiden_vulkan_profile = selected_api == .vulkan and std.ascii.eqlIgnoreCase(title_identifier, "PPSA08832");
+    const use_severed_vulkan_profile = selected_api == .vulkan and std.ascii.eqlIgnoreCase(title_identifier, "PPSA05106");
     // Match the validated gameplay profile without diagnostic flag writes.
     // Other titles retain the smaller active table; every hit checks all bytes.
     vulkan.backend.transient_snapshot_entries = if (use_raiden_vulkan_profile) 4096 else 512;
@@ -987,7 +988,7 @@ fn run(init: std.process.Init) !bool {
     } else |_| true;
     // Keep the GPU fed while the CPU prepares the next resources. This only
     // submits recorded work asynchronously; guest ordering remains intact.
-    const default_batch_age_us: u64 = if (use_big_helmet_gpu_profile or use_raiden_vulkan_profile) 1000 else if (use_astro_bot_gpu_profile) 250 else 0;
+    const default_batch_age_us: u64 = if (use_big_helmet_gpu_profile or use_raiden_vulkan_profile or use_severed_vulkan_profile) 1000 else if (use_astro_bot_gpu_profile) 250 else 0;
     vulkan.backend.command_batch_max_ns = (if (init.minimal.environ.getAlloc(allocator, "PS5_GPU_COMMAND_BATCH_US")) |text| parse: {
         defer allocator.free(text);
         break :parse @min(std.fmt.parseInt(u64, std.mem.trim(u8, text, " \t\r\n"), 10) catch default_batch_age_us, 1000000);
@@ -1043,11 +1044,12 @@ fn run(init: std.process.Init) !bool {
     // These measured workloads spend more on ordering callbacks than they gain
     // from command lookahead. Raiden IV's Vulkan opening also benefits from
     // keeping its short draw preparations on the owner thread.
-    // Retain the environment override for comparisons and other titles.
+    // Severed Steel's short packets also cost more to hand to a worker
+    // than to process inline. Keep the override for comparisons.
     const parallel_commands = if (init.minimal.environ.getAlloc(allocator, "PS5_GPU_PARALLEL_COMMANDS")) |text| enabled: {
         defer allocator.free(text);
         break :enabled !std.mem.eql(u8, std.mem.trim(u8, text, " \t\r\n"), "0");
-    } else |_| !std.ascii.eqlIgnoreCase(title_identifier, gta_iii_title_id) and !use_big_helmet_gpu_profile and !use_astro_bot_gpu_profile and !use_raiden_vulkan_profile;
+    } else |_| !std.ascii.eqlIgnoreCase(title_identifier, gta_iii_title_id) and !use_big_helmet_gpu_profile and !use_astro_bot_gpu_profile and !use_raiden_vulkan_profile and !use_severed_vulkan_profile;
     var adaptive_resource_workers = adaptive_cpu_workers;
     const resource_preparation_workers = if (init.minimal.environ.getAlloc(allocator, "PS5_GPU_RESOURCE_WORKERS")) |text| workers: {
         defer allocator.free(text);
@@ -1146,7 +1148,7 @@ fn run(init: std.process.Init) !bool {
         use_astro_bot_gpu_profile;
     // The current D3D12 path publishes attachment snapshots to guest memory.
     // Reuse the bounded copy/tiling pool for these large transfers as well.
-    const default_copy_workers: u8 = if (selected_api == .d3d12 or use_big_helmet_gpu_profile or use_gta_iii_buffer_profile or use_astro_bot_gpu_profile or
+    const default_copy_workers: u8 = if (selected_api == .d3d12 or use_big_helmet_gpu_profile or use_gta_iii_buffer_profile or use_astro_bot_gpu_profile or use_severed_vulkan_profile or
         std.ascii.eqlIgnoreCase(title_identifier, yotei_title_id) or
         std.ascii.eqlIgnoreCase(title_identifier, little_nightmares_enhanced_title_id)) 4 else 1;
     const gpu_copy_workers: u8 = if (init.minimal.environ.getAlloc(allocator, "PS5_GPU_COPY_WORKERS")) |text| parse: {
@@ -1452,6 +1454,11 @@ fn run(init: std.process.Init) !bool {
             .range_accessible = runtime.firmware.libs.agc_submit.guestRangeAccessible,
             .mapping_identity = runtime.firmware.libs.agc_submit.guestMappingIdentity,
             .can_batch_copy = runtime.firmware.libs.agc_submit.canBatchGuestCopy,
+            .can_batch_write = if (use_severed_vulkan_profile) runtime.firmware.libs.agc_submit.canBatchGuestWrite else null,
+            .clear_generation = if (use_severed_vulkan_profile and enable_gpu_page_tracker)
+                runtime.firmware.libs.agc_submit.trackClearDestination
+            else
+                null,
             // Images must detect native CPU writes even without page tracking.
             // Repeated full-buffer hashing is controlled separately by
             // cache_storage_buffer_contents: it can cost more than uploads.
