@@ -3597,7 +3597,8 @@ const TextureProbe = struct {
 
 /// Distinct sampled sources remembered per frame. A title binding more than
 /// this many in one frame simply re-probes the ones that fall out.
-const maximum_texture_probes = 256;
+const maximum_texture_probes = 512;
+const texture_probe_hint_bits = 10;
 
 /// Whether guest memory still holds the words a program was decoded from.
 fn programWordsMatch(reader: gpu.ShaderMemoryReader, address: u64, words: []const u32) bool {
@@ -7021,6 +7022,7 @@ pub const Renderer = struct {
     analyzed_program_sequence: u64 = 0,
     texture_probes: [maximum_texture_probes]TextureProbe = @splat(.{}),
     texture_probe_count: usize = 0,
+    texture_probe_hints: [1 << texture_probe_hint_bits]u16 = @splat(0),
     texture_cache_hits: u64 = 0,
     texture_cache_misses: u64 = 0,
     active_descriptor_set: ?vk.DescriptorSet = null,
@@ -17078,12 +17080,25 @@ pub const Renderer = struct {
         self.frame_profile.sampled_page_calls +|= 1;
         const track = memory.track_gpu_read orelse return 0;
         const epoch = if (memory.gpu_tracking_epoch) |query| query(memory.context) else 0;
-        for (self.texture_probes[0..self.texture_probe_count]) |probe| {
-            if (epoch != 0 and probe.valid and probe.page_valid and probe.page_epoch == epoch and
-                probe.address == address and probe.span == span)
-            {
-                return probe.page_generation;
+        // A swap on invalidation or a frame reset can leave a stale hint.
+        // Validate the full key and fall back to the dense list on collision.
+        const hash = (address ^ (span *% 0x9e3779b97f4a7c15)) *% 0xbf58476d1ce4e5b9;
+        const hint = &self.texture_probe_hints[hash >> (64 - texture_probe_hint_bits)];
+        const index: usize = find: {
+            if (hint.* < self.texture_probe_count) {
+                const probe = &self.texture_probes[hint.*];
+                if (probe.address == address and probe.span == span) break :find hint.*;
             }
+            for (self.texture_probes[0..self.texture_probe_count], 0..) |*probe, i| {
+                if (probe.address == address and probe.span == span) break :find i;
+            }
+            break :find self.texture_probe_count;
+        };
+        if (index < self.texture_probe_count) {
+            hint.* = @intCast(index);
+            const probe = &self.texture_probes[index];
+            if (epoch != 0 and probe.valid and probe.page_valid and probe.page_epoch == epoch)
+                return probe.page_generation;
         }
         const generation = track(memory.context, address, span);
         const entry = TextureProbe{
@@ -17097,15 +17112,10 @@ pub const Renderer = struct {
             .page_valid = true,
             .valid = true,
         };
-        for (self.texture_probes[0..self.texture_probe_count]) |*probe| {
-            if (probe.address == address and probe.span == span) {
-                probe.* = entry;
-                return generation;
-            }
-        }
-        if (self.texture_probe_count < self.texture_probes.len) {
-            self.texture_probes[self.texture_probe_count] = entry;
-            self.texture_probe_count += 1;
+        if (index < self.texture_probes.len) {
+            self.texture_probes[index] = entry;
+            hint.* = @intCast(index);
+            if (index == self.texture_probe_count) self.texture_probe_count += 1;
         }
         return generation;
     }
@@ -50508,6 +50518,7 @@ test "sampled page queries observe native writes and do not cache without an epo
     renderer.frame_profile = .{};
     renderer.profile_resource_timings = true;
     renderer.texture_probe_count = 0;
+    renderer.texture_probe_hints = @splat(0);
     var watch = Watch{};
     var memory = GuestMemory{ .context = &watch, .read = Watch.read, .write = Watch.write, .track_gpu_read = Watch.track, .gpu_tracking_epoch = Watch.queryEpoch };
     try std.testing.expectEqual(@as(u64, 10), renderer.sampledPageGeneration(memory, 0x1000, 4096));
@@ -50533,6 +50544,17 @@ test "sampled page queries observe native writes and do not cache without an epo
     _ = renderer.sampledPageGeneration(memory, 0x1000, 4096);
     try std.testing.expectEqual(@as(usize, 7), watch.calls);
     try std.testing.expectEqual(@as(usize, 1), renderer.texture_probe_count);
+
+    // Invalidation moves the last entry into the removed slot. A stale
+    // hint must never return that entry for the original address.
+    watch.generation = 40;
+    try std.testing.expectEqual(@as(u64, 40), renderer.sampledPageGeneration(memory, 0x4000, 4096));
+    renderer.invalidateTextureProbes(0x1000, 4);
+    watch.generation = 50;
+    try std.testing.expectEqual(@as(u64, 50), renderer.sampledPageGeneration(memory, 0x1000, 4096));
+    try std.testing.expectEqual(@as(u64, 40), renderer.sampledPageGeneration(memory, 0x4000, 4096));
+    renderer.texture_probe_count = 0;
+    try std.testing.expectEqual(@as(u64, 50), renderer.sampledPageGeneration(memory, 0x4000, 4096));
 }
 
 test "a rasterized colour target aliases a later storage image of the same allocation" {
@@ -52886,6 +52908,7 @@ test "WRITE_DATA batches ordinary packets and retains label ordering and fixed d
     renderer.trace_buffer_size = 0;
     renderer.write_data_callbacks = 0;
     renderer.texture_probe_count = 0;
+    renderer.texture_probe_hints = @splat(0);
     renderer.flat_memory_fault_failed = false;
     renderer.sampled_fault_failed = false;
     renderer.publishing_internal_release = false;

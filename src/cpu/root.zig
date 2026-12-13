@@ -4422,6 +4422,9 @@ pub const Dispatcher = struct {
     key_states: []KeyState = &.{},
     pending_exceptions: [pending_exception_capacity]PendingException =
         [_]PendingException{.{}} ** pending_exception_capacity,
+    // Writers hold lock. A yield with no queued signals can avoid the lock
+    // and the scan of every thread's slot.
+    pending_exception_count: usize = 0,
     lock: Lock = .{},
     wake_epoch: u32 align(@alignOf(u32)) = 1,
     saturated_keys: bool = false,
@@ -4940,6 +4943,7 @@ pub const Dispatcher = struct {
             .handler = handler,
             .exception_type = exception_type,
         };
+        _ = @atomicRmw(usize, &self.pending_exception_count, .Add, 1, .release);
         self.lock.unlock();
 
         // A target already parked in RtlWaitOnAddress must return to the
@@ -4948,12 +4952,14 @@ pub const Dispatcher = struct {
     }
 
     fn takePendingGuestException(self: *Dispatcher, target_thread: u64) ?PendingException {
+        if (@atomicLoad(usize, &self.pending_exception_count, .acquire) == 0) return null;
         self.lock.lock();
         defer self.lock.unlock();
         for (&self.pending_exceptions) |*pending| {
             if (pending.target_thread != target_thread) continue;
             const result = pending.*;
             pending.* = .{};
+            _ = @atomicRmw(usize, &self.pending_exception_count, .Sub, 1, .release);
             return result;
         }
         return null;
@@ -5395,6 +5401,22 @@ test "wake before park is consumed exactly once" {
             .timeout_microseconds = 0,
         }),
     );
+}
+
+test "guest exceptions count distinct targets and keep the latest handler" {
+    var context = TestContext{};
+    try context.init();
+    defer context.deinit();
+    const dispatcher = &context.dispatcher;
+    try testing.expect(dispatcher.takePendingGuestException(10) == null);
+    try Dispatcher.raiseGuestException(dispatcher, 10, 0x1000, 1);
+    try Dispatcher.raiseGuestException(dispatcher, 10, 0x2000, 2);
+    try Dispatcher.raiseGuestException(dispatcher, 20, 0x3000, 3);
+    try testing.expect(dispatcher.takePendingGuestException(30) == null);
+    try testing.expectEqual(@as(u64, 0x2000), dispatcher.takePendingGuestException(10).?.handler);
+    try testing.expect(dispatcher.takePendingGuestException(10) == null);
+    try testing.expectEqual(@as(u64, 0x3000), dispatcher.takePendingGuestException(20).?.handler);
+    try testing.expectEqual(@as(usize, 0), dispatcher.pending_exception_count);
 }
 
 test "new waiters do not consume stale signal tokens" {
