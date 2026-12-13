@@ -23,7 +23,7 @@ supplied locally and is not included in this repository.
 
 | Title | Status | Notes |
 |---|---|---|
-| **Severed Steel**<br><img src="images/severed-steel-exposure-fixed-2026-10-21.jpg" width="240" alt="Severed Steel Trash Compactor after the exposure visibility fix"> | **In-game · rendering defects · low FPS** | **October 21, 2026 follow-up, PPSA05106 v01.000.000, development build:** GPU-written exposure data now reaches CPU memory before completion; the user confirms that black-frame flicker disappeared. RGBA16 UNORM DCC clears remove the observed velocity-buffer smearing; final-position clipping and single-layer depth array views are corrected. **261 flips / 30.0004 s = 8.70 FPS** in stationary Trash Compactor gameplay; RTX 3070 Ti, Vulkan, 1080p output, internal targets up to 3264×1836. **13 FPS is not reached.** The local **`-noraytracing`** workaround remains necessary. Full graphics correctness, audio quality, later levels and completion remain unverified; an initial candidate's memory-allocation failure is unresolved. [Report, workaround and captures](development/severed-steel-startup-2026-10-21.md) |
+| **Severed Steel**<br><img src="images/severed-steel-vulkan-2026-12-13.jpg" width="240" alt="Severed Steel jump tutorial with a blue stripe on the climbable wall"> | **Playable · Completable** | **December 13, 2026 · PPSA05106 v01.000.000 · Vulkan**. The project maintainer assigned this grade. The [development build](https://github.com/iStark/PS5PCEM/commit/850959cf70c7b9be7c04239e22fc963f4c1bab44) averaged **21.55 FPS** in the jump tutorial, up from 11.00 FPS in the same scene. This run used `-noraytracing` and covered one scene. [Benchmark and screenshot](#severed-steel-vulkan-gameplay) · [Earlier fixes and workaround](development/severed-steel-startup-2026-10-21.md) |
 | **ASTRO BOT**<br><img src="images/astro-bot-dcc-movement-2026-11-01.png" width="240" alt="ASTRO at the first movement tutorial after the scene-blur correction"> | **In-game · graphics improved · low FPS** | **November 1, 2026, PPSA21564 v01.018.000, development build, Vulkan:** scene-wide crash-site blur is fixed by preserving compute-written HDR contents across stale DCC clears, together with the preceding blend-constant correction. The maintainer also reports the fix visible in the game window. After DualSense wake-up, the first movement tutorial measures **5.33 FPS** (160 flips/presents in 30.000633 s), with a fixed camera and idle scene animations. This is not a paired speedup or a new movement-input test. Earlier character control was verified. A same-process DCC on/off/on comparison visibly restores, loses and restores sharpness at the wake-up prompt. **606 GPU/Vulkan tests and 18 native GPU cases pass**. The latest profile has no rejected draws/dispatches or unsupported compute, but **12 unresolved storage bindings** and **234.6 MiB/frame readbacks** remain. Later levels and completion remain unverified. [Gameplay/tutorial capture and measurement](development/astro-bot-compute-dcc-2026-11-01.md#movement-tutorial-follow-up) · [Before/after comparison](development/astro-bot-compute-dcc-2026-11-01.md#live-visual-comparison) |
 | **Goat Simulator 3**<br><img src="images/goat-simulator-3-gameplay-2026-10-13.jpg" width="240" alt="Goat Simulator 3 controllable farm scene and HUD rendered upside down"> | **In-game · inverted image · low FPS** | **October 13, 2026, PPSA04158 v01.000.000:** the full installation and existing runner reach the farm after a long new-world load and cart introduction. Keyboard movement is verified; the compass and Goat Castle objective render. **1.8 FPS median (1.7–1.8)** from 30 stationary window-counter readings over 30.011 seconds. The scene/HUD remain inverted after closing pause; repeated menu subframes, shading artifacts, unsupported 3D storage images and unresolved bindings remain. Save files are created; reload, audio quality, multiplayer and completion are unverified. Development build, RTX 3070 Ti, 1080p output, internal targets up to 3200×1800. [Gameplay capture and report](development/goat-simulator-3-gameplay-2026-10-13.md) |
 | **Minecraft Legends**<br><img src="images/minecraft-legends-gameplay-2026-10-13.jpg" width="240" alt="Minecraft Legends tutorial with a mounted hero, health hearts and severe color corruption"> | **In-game · severe rendering defects** | **October 13, 2026, PPSA05510 v01.013.000:** real file rename unblocks LevelDB world creation. A fresh run reaches the opening tutorial; keyboard movement and turning are verified. Severe color/lighting corruption, large black regions and missing glyphs remain. No sustained FPS benchmark, save reload, audio-quality or completion check. 653 HLE tests pass. Development build. [Gameplay capture and report](development/minecraft-legends-campaign-2026-10-13.md) · [Startup fixes](development/minecraft-legends-startup-2026-10-12.md) |
@@ -419,6 +419,25 @@ check only, with game execution and compatibility untested.
 [Failure, fix and validation](development/gta3-pkg-extraction-2026-10-02.md).
 
 ## Screenshots
+
+### Severed Steel Vulkan gameplay
+
+![Severed Steel jump tutorial in the December 13 Vulkan build](images/severed-steel-vulkan-2026-12-13.jpg)
+
+*December 13, 2026 · Windows · Ryzen 7 7700 · GeForce RTX 3070 Ti · 1080p output.*
+
+After loading the campaign with Continue, we held the camera still facing
+the climbing wall. The original local build averaged **11.00 FPS** over
+330 frames in 30 seconds. The [Vulkan changes on main](https://github.com/iStark/PS5PCEM/commit/850959cf70c7b9be7c04239e22fc963f4c1bab44)
+averaged **21.55 FPS** over 1,293 frames in 60 seconds after warm-up.
+Five-second averages ranged from 20.4 to 22.0 FPS. Both runs used
+`-noraytracing` and internal targets up to 3264×1836.
+
+The new build batches command writes and reuses image clears when the
+tracked memory is unchanged. These changes landed after 0.3.7. The
+benchmark covers the tutorial only. We did not repeat a full playthrough.
+
+### Earlier development captures
 
 ![Severed Steel Trash Compactor after the exposure visibility fix](images/severed-steel-exposure-fixed-2026-10-21.jpg)
 
