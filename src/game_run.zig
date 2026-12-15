@@ -756,6 +756,8 @@ fn run(init: std.process.Init) !bool {
         try out.flush();
     }
     defer runtime.firmware.filesystem.detach();
+    runtime.firmware.libs.services.trophies.attach(io, .cwd(), title_identifier);
+    defer runtime.firmware.libs.services.trophies.detach();
 
     const rtc_day_offset: i32 = if (init.minimal.environ.getAlloc(
         allocator,

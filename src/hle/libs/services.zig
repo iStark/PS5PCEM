@@ -583,17 +583,7 @@ pub fn udsCreateHandle(first: u64, second: u64, _: u64, _: u64, _: u64, _: u64) 
     return errno.ok;
 }
 
-pub fn udsCreateEvent(_: u64, _: u64, third: u64, fourth: u64, _: u64, _: u64) callconv(abi.guest) i32 {
-    const output = if (third != 0 and kernel_memory.isGuestRangeAccessible(third, @sizeOf(i32)))
-        third
-    else if (fourth != 0 and kernel_memory.isGuestRangeAccessible(fourth, @sizeOf(i32)))
-        fourth
-    else
-        return errno.KernelError.efault.raw();
-    const handle: *i32 = @ptrFromInt(output);
-    handle.* = uds_next_handle.fetchAdd(1, .acq_rel);
-    return errno.ok;
-}
+pub const trophies = @import("uds_trophies.zig");
 
 /// There is no host save-data dialog yet, so an opened dialog is considered
 /// dismissed by the time the title polls it.  Returning FINISHED avoids the

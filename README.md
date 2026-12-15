@@ -47,6 +47,16 @@ In both the grid and the table, a green check means the launcher found Vulkan
 cache data for the game. A gray dash means it could not identify a cache for
 that title. Older shared caches gain per-game records as games save new data.
 
+In development builds, click the gold cup on a cover or table row to view a
+game's trophies. The launcher reads the base set from `sce_sys/trophy2/trophy00.ucp`
+in an extracted game folder. It uses the launcher's language when available.
+Use the mouse wheel or arrow keys to change pages and Esc to return.
+
+The runner records explicit `_UnlockTrophy` events locally in
+`trophies/<title ID>/`. The list does not sync with PSN or reconstruct earlier
+unlocks from save files. Trophies based on other events or cumulative
+statistics may remain locked.
+
 Version 0.3.7 offers **Vulkan / DirectX 12** in the Windows library and Settings.
 DirectX 12 is an experimental native backend with limited PM4 and shader support;
 it is not ready for normal gameplay. Vulkan remains the default. See the

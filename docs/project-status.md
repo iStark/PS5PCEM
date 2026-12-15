@@ -23,6 +23,7 @@ supplied locally and is not included in this repository.
 
 | Title | Status | Notes |
 |---|---|---|
+| **Gothic II Complete Classic**<br><img src="images/gothic-ii-vulkan-2026-12-15.jpg" width="240" alt="Campfire under a large rock in the opening cinematic"> | **Intro and menus** | **December 15, 2026 · PPSA26050 v01.000.000 · Vulkan**. Both logos, the main menu and the New Game cinematic render. The duplicate image in the upper left is gone. The first conversation with Xardas shows text over a dark background. The 3D scene is missing. [Test details](#gothic-ii-complete-classic-on-vulkan) |
 | **Record of Lodoss War -Deedlit in Wonder Labyrinth-**<br><img src="images/record-of-lodoss-war-vulkan-2026-12-13.jpg" width="240" alt="Deedlit jumping beside the glowing save statue in Stage 1"> | **Playable · Completable** | **December 13, 2026 · PPSA05347 v01.000.001 · Vulkan**. The project maintainer assigned this grade. After the audio startup fix, all eight launches reached the first frame in **1.46–1.92 seconds**. Loading Stage 1, movement, jumping and sword attacks were verified. [Test and gameplay screenshot](#record-of-lodoss-war-vulkan-gameplay) |
 | **Severed Steel**<br><img src="images/severed-steel-vulkan-2026-12-13.jpg" width="240" alt="Severed Steel jump tutorial with a blue stripe on the climbable wall"> | **Playable · Completable** | **December 13, 2026 · PPSA05106 v01.000.000 · Vulkan**. The project maintainer assigned this grade. The [development build](https://github.com/iStark/PS5PCEM/commit/850959cf70c7b9be7c04239e22fc963f4c1bab44) averaged **21.55 FPS** in the jump tutorial, up from 11.00 FPS in the same scene. This run used `-noraytracing` and covered one scene. [Benchmark and screenshot](#severed-steel-vulkan-gameplay) · [Earlier fixes and workaround](development/severed-steel-startup-2026-10-21.md) |
 | **ASTRO BOT**<br><img src="images/astro-bot-dcc-movement-2026-11-01.png" width="240" alt="ASTRO at the first movement tutorial after the scene-blur correction"> | **In-game · graphics improved · low FPS** | **November 1, 2026, PPSA21564 v01.018.000, development build, Vulkan:** scene-wide crash-site blur is fixed by preserving compute-written HDR contents across stale DCC clears, together with the preceding blend-constant correction. The maintainer also reports the fix visible in the game window. After DualSense wake-up, the first movement tutorial measures **5.33 FPS** (160 flips/presents in 30.000633 s), with a fixed camera and idle scene animations. This is not a paired speedup or a new movement-input test. Earlier character control was verified. A same-process DCC on/off/on comparison visibly restores, loses and restores sharpness at the wake-up prompt. **606 GPU/Vulkan tests and 18 native GPU cases pass**. The latest profile has no rejected draws/dispatches or unsupported compute, but **12 unresolved storage bindings** and **234.6 MiB/frame readbacks** remain. Later levels and completion remain unverified. [Gameplay/tutorial capture and measurement](development/astro-bot-compute-dcc-2026-11-01.md#movement-tutorial-follow-up) · [Before/after comparison](development/astro-bot-compute-dcc-2026-11-01.md#live-visual-comparison) |
@@ -420,6 +421,29 @@ check only, with game execution and compatibility untested.
 [Failure, fix and validation](development/gta3-pkg-extraction-2026-10-02.md).
 
 ## Screenshots
+
+### Gothic II Complete Classic on Vulkan
+
+![A campfire beneath a large rock in the opening cinematic, with the caption The Penal Colony of Khorinis](images/gothic-ii-vulkan-2026-12-15.jpg)
+
+*December 15, 2026 · PPSA26050 v01.000.000 · Windows · GeForce RTX 3070 Ti ·
+Vulkan · 1080p output · Speed preset · no frame limit · development build after 0.3.7.*
+
+The loader originally resolved 1,303 of 1,305 imports. Implementing
+`sem_getvalue` and providing an offline entry point for
+`sceNpTrophy2ShowTrophyList` brought that count to **1,305 of 1,305**.
+The game reached the main menu and accepted New Game.
+
+The intro used to show a nearly monochrome picture with a smaller colour
+copy in the upper left. The game samples NV12 video in pixels. Its colour
+plane has half the width and height of the brightness plane. Vulkan now
+keeps the game’s shader for these pixel coordinates so each plane uses the
+correct scale. We checked both logos and the campfire shot shown above.
+
+In the first conversation with Xardas, subtitles and dialogue choices
+appeared against a dark background. The 3D scene was missing. Gameplay
+and completion remain unverified. The launcher separately listed 56
+trophies from the local game files.
 
 ### Record of Lodoss War Vulkan gameplay
 

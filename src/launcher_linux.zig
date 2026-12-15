@@ -21,6 +21,9 @@ const performance_mode = @import("performance_mode.zig");
 const graphics_api = @import("graphics_api.zig");
 const frame_limit = @import("frame_limit.zig");
 const library_cache = @import("launcher_cache.zig");
+const trophies = @import("launcher_trophies.zig");
+const TrophyViewer = trophies.Viewer(TrophyHost);
+var trophy_viewer: TrophyViewer = .{};
 
 const Language = common.Language;
 const language_labels = common.language_labels;
@@ -30,6 +33,7 @@ test {
     // The shared files' own tests run with each launcher's.
     _ = common;
     _ = library_cache;
+    _ = trophies;
     _ = frame_limit;
 }
 
@@ -56,7 +60,7 @@ const Rect = struct {
     right: i32,
     bottom: i32,
 
-    fn contains(self: Rect, x: i32, y: i32) bool {
+    pub fn contains(self: Rect, x: i32, y: i32) bool {
         return x >= self.left and x < self.right and y >= self.top and y < self.bottom;
     }
 };
@@ -94,6 +98,40 @@ var search_text: [512]u8 = @splat(0);
 var search_length: usize = 0;
 var search_shown = false;
 
+const TrophyHost = struct {
+    pub const Area = Rect;
+    pub const Image = ?*anyopaque;
+    pub const Context = *anyopaque;
+    pub const fill = roundFill;
+    pub const image = drawPixbuf;
+    pub const status = setStatus;
+    pub fn utf8(buffer: []u8, string: []const u8) []const u8 {
+        if (string.len > buffer.len) return "";
+        @memcpy(buffer[0..string.len], string);
+        return buffer[0..string.len];
+    }
+    pub fn home(buffer: []u8) []const u8 {
+        return emulatorHomeDirectory(buffer) orelse "";
+    }
+    pub fn line(cr: Context, value: []const u8, rect: Rect, color: u32, font: trophies.Font, center: bool) void {
+        text(cr, value, rect, color, switch (font) {
+            .small => .small,
+            .medium => .medium,
+            .title => .title,
+        }, .{ .alignment = if (center) .center else .left, .vertical_center = true, .ellipsis = .end });
+    }
+    pub fn free(bitmap: *anyopaque) void {
+        native.g_object_unref(bitmap);
+    }
+    pub fn decode(bytes: []const u8) Image {
+        const loader = native.gdk_pixbuf_loader_new() orelse return null;
+        defer native.g_object_unref(loader);
+        if (native.gdk_pixbuf_loader_write(loader, bytes.ptr, bytes.len, null) == 0) return null;
+        if (native.gdk_pixbuf_loader_close(loader, null) == 0) return null;
+        return native.g_object_ref(native.gdk_pixbuf_loader_get_pixbuf(loader) orelse return null);
+    }
+};
+
 const RecentGame = struct {
     folder: [1024]u8 = @splat(0),
     folder_length: usize = 0,
@@ -102,6 +140,7 @@ const RecentGame = struct {
     identifier: [32]u8 = @splat(0),
     identifier_length: usize = 0,
     cached: ?bool = null,
+    has_trophies: bool = false,
     /// A GdkPixbuf of the title's icon0.png, owned by this entry.
     icon: ?*anyopaque = null,
 };
@@ -466,6 +505,7 @@ pub fn main(init: std.process.Init) !void {
 }
 
 fn onDestroy(_: *anyopaque, _: ?*anyopaque) callconv(.c) void {
+    trophy_viewer.close();
     // Closing the launcher abandons the extraction, as on Windows.
     if (extract_pid > 0) _ = std.c.kill(extract_pid, std.c.SIG.TERM);
     native.gtk_main_quit();
@@ -473,6 +513,7 @@ fn onDestroy(_: *anyopaque, _: ?*anyopaque) callconv(.c) void {
 
 fn onWindowFocus(_: *anyopaque, _: *anyopaque, _: ?*anyopaque) callconv(.c) c_int {
     for (recent_games[0..recent_game_count]) |*game| game.cached = null;
+    trophy_viewer.refresh();
     redraw();
     return 0;
 }
@@ -679,6 +720,7 @@ fn libraryDotAt(x: i32, y: i32) ?usize {
 }
 
 fn stepLibraryPage(delta: i32) bool {
+    if (trophy_viewer.active()) return trophy_viewer.step(delta);
     const pages: i32 = @intCast(libraryPageCount());
     const next = @as(i32, @intCast(library_page)) + delta;
     if (next < 0 or next >= pages) return false;
@@ -711,6 +753,7 @@ fn recentRemoveAt(x: i32, y: i32) ?usize {
 }
 
 fn libraryToolbarVisible() bool {
+    if (trophy_viewer.active()) return false;
     return current_page == .library and extract_state == .idle and recent_game_count != 0;
 }
 
@@ -727,6 +770,7 @@ fn searchPlaceholderAt(x: i32, y: i32) bool {
 fn clickableAt(x: i32, y: i32) bool {
     if (indexOfRect(&nav_rects, x, y) != null) return true;
     if (update_rect.contains(x, y)) return update_state != .checking;
+    if (trophy_viewer.active()) return trophy_viewer.clickable(x, y);
     return switch (current_page) {
         .library => recentGameAt(x, y) != null or
             indexOfRect(&library_frame_limit_rects, x, y) != null or
@@ -840,6 +884,17 @@ fn onScroll(_: *anyopaque, event: *const EventScroll, _: ?*anyopaque) callconv(.
 }
 
 fn onKeyPress(_: *anyopaque, event: *const EventKey, _: ?*anyopaque) callconv(.c) c_int {
+    if (trophy_viewer.active()) {
+        switch (event.keyval) {
+            keyval_escape => trophy_viewer.close(),
+            0xff51, 0xff55 => _ = trophy_viewer.step(-1),
+            0xff53, 0xff56 => _ = trophy_viewer.step(1),
+            else => return 0,
+        }
+        syncSearchBox();
+        redraw();
+        return 1;
+    }
     if (search_entry) |entry| {
         // The entry handles its own keys; see onSearchKey.
         if (native.gtk_widget_has_focus(entry) != 0) return 0;
@@ -924,6 +979,7 @@ fn setCursor(cursor: Cursor) void {
 
 fn handleClick(x: i32, y: i32) void {
     if (indexOfRect(&nav_rects, x, y)) |index| {
+        trophy_viewer.close();
         switch (index) {
             0 => current_page = .library,
             1 => current_page = .input,
@@ -950,6 +1006,17 @@ fn handleClick(x: i32, y: i32) void {
 }
 
 fn handleLibraryClick(x: i32, y: i32) void {
+    if (trophy_viewer.active()) return trophy_viewer.click(x, y);
+    if (recentGameAt(x, y)) |index| {
+        const game = &recent_games[index];
+        if (game.has_trophies) {
+            const slot = librarySlotOf(index) orelse return;
+            if (TrophyViewer.badgeArea(libraryGameRect(slot), library_view == .table).contains(x, y)) {
+                trophy_viewer.open(app_io, game, language);
+                return;
+            }
+        }
+    }
     if (indexOfRect(&library_frame_limit_rects, x, y)) |index| {
         selected_frame_limit = frame_limit.choices[index];
         saveSettings();
@@ -1201,6 +1268,7 @@ fn drawNavItem(cr: *anyopaque, page: Page, top: i32, label: Phrase, index: []con
 }
 
 fn drawLibrary(cr: *anyopaque) void {
+    if (trophy_viewer.active()) return trophy_viewer.draw(cr, language);
     if (libraryToolbarVisible()) {
         pageHeadingBefore(cr, .library_heading, .library_subtitle, library_search_rect.left - 16);
         drawLibraryToolbar(cr);
@@ -1386,6 +1454,7 @@ fn drawLibraryGame(cr: *anyopaque, game: *const RecentGame, index: usize, slot: 
         text(cr, "PS5", artwork, 0x00ffac64, .title, .{ .alignment = .center, .vertical_center = true });
     }
     library_cache.badge(cr, roundFill, rectangle.left + 6, rectangle.top + 6, game.cached orelse false);
+    if (game.has_trophies) TrophyViewer.badge(cr, rectangle, false);
     const label_area = Rect{ .left = rectangle.left + 10, .top = rectangle.top + 151, .right = rectangle.right - 10, .bottom = rectangle.bottom - 6 };
     if (game.title_length != 0) {
         text(cr, game.title[0..game.title_length], label_area, 0x00f4f0ea, .small, .{ .alignment = .center });
@@ -1466,12 +1535,13 @@ fn drawLibraryRow(cr: *anyopaque, game: *const RecentGame, index: usize, slot: u
         roundFill(cr, icon, 6, 0x00352c27);
     }
     library_cache.badge(cr, roundFill, row.left + 47, row.top + 7, game.cached orelse false);
+    if (game.has_trophies) TrophyViewer.badge(cr, row, true);
     const line = TextOptions{ .vertical_center = true };
     text(cr, game.title[0..game.title_length], .{ .left = table_title_left, .top = row.top, .right = table_identifier_left - 12, .bottom = row.bottom }, 0x00f4f0ea, .regular, line);
     text(cr, game.identifier[0..game.identifier_length], .{ .left = table_identifier_left, .top = row.top, .right = table_folder_left - 12, .bottom = row.bottom }, 0x00a39890, .small, line);
     // The end of a path names the game's own folder, so the middle is what
     // gives way when it does not fit.
-    text(cr, game.folder[0..game.folder_length], .{ .left = table_folder_left, .top = row.top, .right = table_folder_right, .bottom = row.bottom }, 0x007e746d, .small, .{ .vertical_center = true, .ellipsis = .middle });
+    text(cr, game.folder[0..game.folder_length], .{ .left = table_folder_left, .top = row.top, .right = if (game.has_trophies) row.right - 76 else table_folder_right, .bottom = row.bottom }, 0x007e746d, .small, .{ .vertical_center = true, .ellipsis = .middle });
     if (hovered) {
         const remove = recentRemoveRect(slot);
         roundFill(cr, remove, 13, if (hovered_recent_remove) 0x004848d8 else 0x00403934);
@@ -1990,6 +2060,8 @@ fn loadRecentGame(folder: []const u8) ?RecentGame {
     }
     if (game.title_length == 0) game.title_length = copyUtf8(&game.title, folder[baseNameStart(folder)..]);
     game.icon = loadGameIcon(folder);
+    var trophy_path: [4096]u8 = undefined;
+    game.has_trophies = game.identifier_length == 9 and trophies.exists(app_io, TrophyHost.utf8(&trophy_path, folder));
     return game;
 }
 

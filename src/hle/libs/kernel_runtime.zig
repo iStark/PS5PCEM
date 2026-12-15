@@ -1595,6 +1595,37 @@ fn posixSemaphorePost(address: ?*const u32) callconv(abi.guest) i32 {
     return signalSemaphore(handle, 1, 0, 0, 0, 0);
 }
 
+// Count only available tokens. signalSemaphore reserves tokens for blocked
+// waiters under the same lock before it wakes them.
+fn availableSemaphoreCount(handle: u32) ?i32 {
+    kernel_object_lock.lock();
+    defer kernel_object_lock.unlock();
+    const object = findSemaphore(handle) orelse return null;
+    return if (object.deleted) null else object.count;
+}
+
+fn posixSemaphoreGetvalue(address: ?*const u32, output: ?*i32) callconv(abi.guest) i32 {
+    const handle = posixSemaphoreHandle(address) orelse {
+        setErrno(errno.Posix.einval);
+        return -1;
+    };
+    const value = output orelse {
+        setErrno(errno.Posix.einval);
+        return -1;
+    };
+    if (!semaphoreSlotWritable(@ptrCast(value))) {
+        setErrno(errno.Posix.efault);
+        return -1;
+    }
+    const count = availableSemaphoreCount(handle) orelse {
+        setErrno(errno.Posix.einval);
+        return -1;
+    };
+    notifySemaphoreSlotWrite(@ptrCast(value));
+    value.* = count;
+    return 0;
+}
+
 fn posixSemaphoreDestroy(address: ?*u32) callconv(abi.guest) i32 {
     const semaphore = address orelse return KernelError.einval.raw();
     const handle = posixSemaphoreHandle(semaphore) orelse return KernelError.einval.raw();
@@ -2634,6 +2665,7 @@ pub const posix_exports = [_]symbols.Export{
     .{ .name = "sem_init", .function = trace.wrap("sem_init", &posixSemaphoreInit), .expect_id = "pDuPEf3m4fI" },
     .{ .name = "sem_wait", .function = trace.wrap("sem_wait", &posixSemaphoreWait), .expect_id = "YCV5dGGBcCo" },
     .{ .name = "sem_post", .function = trace.wrap("sem_post", &posixSemaphorePost), .expect_id = "IKP8typ0QUk" },
+    .{ .name = "sem_getvalue", .function = trace.wrap("sem_getvalue", &posixSemaphoreGetvalue), .expect_id = "Bq+LRV-N6Hk" },
     .{ .name = "sem_destroy", .function = trace.wrap("sem_destroy", &posixSemaphoreDestroy), .expect_id = "cDW233RAwWo" },
 
     // The rest of the socket surface, refused like `send` above it. The
@@ -3107,6 +3139,35 @@ test "semaphore cancel and delete complete blocked waiters explicitly" {
         KernelError.enoent.raw(),
         pollSemaphore(backend.handle, 1, 0, 0, 0, 0),
     );
+}
+
+test "POSIX sem_getvalue reads available tokens without consuming them" {
+    const testing = std.testing;
+    resetKernelObjects();
+    defer resetKernelObjects();
+    const saved_errno = errnoAddress().*;
+    defer setErrno(saved_errno);
+    var sem: u32 = 0;
+    var value: i32 = -1;
+    try testing.expectEqual(@as(i32, 0), posixSemaphoreInit(&sem, 0, 1));
+    try testing.expectEqual(@as(i32, 0), posixSemaphoreGetvalue(&sem, &value));
+    try testing.expectEqual(@as(i32, 1), value);
+    try testing.expectEqual(@as(i32, 0), posixSemaphoreGetvalue(&sem, &value));
+    try testing.expectEqual(@as(i32, 1), value);
+    try testing.expectEqual(@as(i32, 0), posixSemaphoreWait(&sem));
+    try testing.expectEqual(@as(i32, 0), posixSemaphoreGetvalue(&sem, &value));
+    try testing.expectEqual(@as(i32, 0), value);
+    try testing.expectEqual(@as(i32, 0), posixSemaphorePost(&sem));
+    try testing.expectEqual(@as(i32, 0), posixSemaphoreGetvalue(&sem, &value));
+    try testing.expectEqual(@as(i32, 1), value);
+    try testing.expectEqual(@as(i32, -1), posixSemaphoreGetvalue(&sem, null));
+    try testing.expectEqual(errno.Posix.einval, errnoAddress().*);
+    const stale = sem;
+    try testing.expectEqual(@as(i32, 0), posixSemaphoreDestroy(&sem));
+    try testing.expectEqual(@as(i32, -1), posixSemaphoreGetvalue(&stale, &value));
+    try testing.expectEqual(errno.Posix.einval, errnoAddress().*);
+    try testing.expectEqual(@as(i32, -1), posixSemaphoreGetvalue(null, &value));
+    try testing.expectEqual(@as(i32, 1), value);
 }
 
 test "pthread semaphores consume tokens and validate lifetime and count bounds" {

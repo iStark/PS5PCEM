@@ -16,6 +16,9 @@ const performance_mode = @import("performance_mode.zig");
 const graphics_api = @import("graphics_api.zig");
 const frame_limit = @import("frame_limit.zig");
 const library_cache = @import("launcher_cache.zig");
+const trophies = @import("launcher_trophies.zig");
+const TrophyViewer = trophies.Viewer(TrophyHost);
+var trophy_viewer: TrophyViewer = .{};
 var app_io: std.Io = undefined;
 
 comptime {
@@ -51,6 +54,7 @@ test {
     // The shared files' own tests run with each launcher's.
     _ = common;
     _ = library_cache;
+    _ = trophies;
     _ = frame_limit;
 }
 
@@ -60,7 +64,7 @@ const Rect = struct {
     right: i32,
     bottom: i32,
 
-    fn contains(self: Rect, x: i32, y: i32) bool {
+    pub fn contains(self: Rect, x: i32, y: i32) bool {
         return x >= self.left and x < self.right and y >= self.top and y < self.bottom;
     }
 };
@@ -119,6 +123,53 @@ var search_edit_original: isize = 0;
 var search_shown = false;
 var search_brush: Win32.Brush = null;
 const search_edit_id: usize = 100;
+const TrophyHost = struct {
+    pub const Area = Rect;
+    pub const Image = Win32.Bitmap;
+    pub const Context = Win32.DeviceContext;
+    pub const fill = roundFill;
+    pub const image = drawBitmap;
+    pub const status = setStatus;
+    pub fn utf8(buffer: []u8, string: []const u16) []const u8 {
+        const len = std.unicode.utf16LeToUtf8(buffer, string) catch return "";
+        return buffer[0..len];
+    }
+    pub fn home(buffer: []u8) []const u8 {
+        var path: [1024]u16 = undefined;
+        const n = emulatorHomeDirectory(&path);
+        return utf8(buffer, path[0..n]);
+    }
+    pub fn line(dc: Context, value: []const u8, rect: Rect, color: u32, font: trophies.Font, center: bool) void {
+        const flags = Win32.dt_single_line | Win32.dt_vertical_center | Win32.dt_end_ellipsis |
+            (if (center) Win32.dt_center else Win32.dt_left);
+        textUtf8(dc, value, rect, color, switch (font) {
+            .small => small_font,
+            .medium => medium_font,
+            .title => title_font,
+        }, flags);
+    }
+    pub fn free(bitmap: Image) void {
+        _ = Win32.DeleteObject(bitmap);
+    }
+    const Stream = extern struct {
+        vtable: *const extern struct {
+            query: *const anyopaque,
+            add_ref: *const anyopaque,
+            release: *const fn (*Stream) callconv(.winapi) u32,
+        },
+    };
+    extern "shlwapi" fn SHCreateMemStream([*]const u8, u32) callconv(.winapi) ?*Stream;
+    extern "gdiplus" fn GdipCreateBitmapFromStream(*Stream, *Win32.GdiPlusImage) callconv(.winapi) i32;
+    pub fn decode(bytes: []const u8) Image {
+        if (!gdiplus_ready) return null;
+        const stream = SHCreateMemStream(bytes.ptr, @intCast(bytes.len)) orelse return null;
+        defer _ = stream.vtable.release(stream);
+        var source: Win32.GdiPlusImage = null;
+        if (GdipCreateBitmapFromStream(stream, &source) != 0) return null;
+        return thumbnailForIcon(source);
+    }
+};
+
 const RecentGame = struct {
     folder: [1024]u16 = @splat(0),
     folder_length: usize = 0,
@@ -127,6 +178,7 @@ const RecentGame = struct {
     identifier: [32]u16 = @splat(0),
     identifier_length: usize = 0,
     cached: ?bool = null,
+    has_trophies: bool = false,
     icon: Win32.Bitmap = null,
 };
 var recent_games: [maximum_recent_games]RecentGame = @splat(.{});
@@ -224,6 +276,7 @@ pub fn main(init: std.process.Init) !void {
     // launcher runs, and asking per repaint would load the loader every frame.
     probeVulkan();
     defer destroyRecentGames();
+    defer trophy_viewer.close();
     createFonts();
     defer destroyFonts();
 
@@ -305,6 +358,7 @@ fn windowProcedure(
     switch (message) {
         Win32.wm_activate => if (word_parameter & 0xffff != 0) {
             for (recent_games[0..recent_game_count]) |*game| game.cached = null;
+            trophy_viewer.refresh();
             _ = Win32.InvalidateRect(window, null, 0);
         },
         Win32.wm_paint => {
@@ -454,6 +508,17 @@ fn windowProcedure(
             }
         },
         Win32.wm_key_down => {
+            if (trophy_viewer.active()) {
+                switch (word_parameter) {
+                    0x1b => trophy_viewer.close(),
+                    0x25, 0x21 => _ = trophy_viewer.step(-1),
+                    0x27, 0x22 => _ = trophy_viewer.step(1),
+                    else => return 0,
+                }
+                syncSearchBox(window);
+                _ = Win32.InvalidateRect(window, null, 0);
+                return 0;
+            }
             if (capture_mapping == null and word_parameter == 'F' and
                 Win32.GetKeyState(Win32.vk_control) < 0 and libraryToolbarVisible())
             {
@@ -629,6 +694,7 @@ fn libraryDotAt(x: i32, y: i32) ?usize {
 /// Moves by whole pages and stops at the ends. Reports whether anything
 /// moved, so a wheel notch at the last page does not repaint the window.
 fn stepLibraryPage(delta: i32) bool {
+    if (trophy_viewer.active()) return trophy_viewer.step(delta);
     const pages: i32 = @intCast(libraryPageCount());
     const next = @as(i32, @intCast(library_page)) + delta;
     if (next < 0 or next >= pages) return false;
@@ -665,6 +731,7 @@ fn recentRemoveAt(x: i32, y: i32) ?usize {
 /// Search and the view switch only mean something once there is a library to
 /// look through, and they make way for the extraction panel.
 fn libraryToolbarVisible() bool {
+    if (trophy_viewer.active()) return false;
     return current_page == .library and extract_state == .idle and recent_game_count != 0;
 }
 
@@ -879,6 +946,7 @@ fn indexOfRect(rects: []const Rect, x: i32, y: i32) ?usize {
 fn clickableAt(x: i32, y: i32) bool {
     if (indexOfRect(&nav_rects, x, y) != null) return true;
     if (update_rect.contains(x, y)) return update_state != .checking;
+    if (trophy_viewer.active()) return trophy_viewer.clickable(x, y);
     return switch (current_page) {
         .library => recentGameAt(x, y) != null or
             indexOfRect(&library_graphics_api_rects, x, y) != null or
@@ -915,6 +983,7 @@ fn clickableAt(x: i32, y: i32) bool {
 
 fn handleClick(window: Win32.Window, x: i32, y: i32) void {
     if (indexOfRect(&nav_rects, x, y)) |index| {
+        trophy_viewer.close();
         switch (index) {
             0 => current_page = .library,
             1 => current_page = .input,
@@ -940,6 +1009,17 @@ fn handleClick(window: Win32.Window, x: i32, y: i32) void {
 }
 
 fn handleLibraryClick(window: Win32.Window, x: i32, y: i32) void {
+    if (trophy_viewer.active()) return trophy_viewer.click(x, y);
+    if (recentGameAt(x, y)) |index| {
+        const game = &recent_games[index];
+        if (game.has_trophies) {
+            const slot = librarySlotOf(index) orelse return;
+            if (TrophyViewer.badgeArea(libraryGameRect(slot), library_view == .table).contains(x, y)) {
+                trophy_viewer.open(app_io, game, language);
+                return;
+            }
+        }
+    }
     if (indexOfRect(&library_graphics_api_rects, x, y)) |index| {
         selectGraphicsApi(index);
         return;
@@ -1242,6 +1322,7 @@ fn refreshLibraryCache() void {
 }
 
 fn drawLibrary(dc: Win32.DeviceContext) void {
+    if (trophy_viewer.active()) return trophy_viewer.draw(dc, language);
     if (libraryToolbarVisible()) {
         pageHeadingBefore(dc, .library_heading, .library_subtitle, library_search_rect.left - 16);
         drawLibraryToolbar(dc);
@@ -1428,6 +1509,7 @@ fn drawLibraryGame(dc: Win32.DeviceContext, game: RecentGame, index: usize, slot
         text(dc, w("PS5"), -1, .{ .left = artwork.left, .top = artwork.top + 52, .right = artwork.right, .bottom = artwork.bottom }, 0x00ffac64, title_font, Win32.dt_center);
     }
     library_cache.badge(dc, roundFill, rectangle.left + 6, rectangle.top + 6, game.cached orelse false);
+    if (game.has_trophies) TrophyViewer.badge(dc, rectangle, false);
     if (game.title_length != 0) {
         text(dc, &game.title, @intCast(game.title_length), .{ .left = rectangle.left + 10, .top = rectangle.top + 151, .right = rectangle.right - 10, .bottom = rectangle.bottom - 6 }, 0x00f4f0ea, small_font, Win32.dt_center | Win32.dt_end_ellipsis);
     } else {
@@ -1520,11 +1602,12 @@ fn drawLibraryRow(dc: Win32.DeviceContext, game: RecentGame, index: usize, slot:
         roundFill(dc, icon, 6, 0x00352c27);
     }
     library_cache.badge(dc, roundFill, row.left + 47, row.top + 7, game.cached orelse false);
+    if (game.has_trophies) TrophyViewer.badge(dc, row, true);
     const line = Win32.dt_left | Win32.dt_vertical_center | Win32.dt_single_line;
     const title_area = Rect{ .left = table_title_left, .top = row.top, .right = table_identifier_left - 12, .bottom = row.bottom };
     text(dc, &game.title, @intCast(game.title_length), title_area, 0x00f4f0ea, regular_font, line | Win32.dt_end_ellipsis);
     text(dc, &game.identifier, @intCast(game.identifier_length), .{ .left = table_identifier_left, .top = row.top, .right = table_folder_left - 12, .bottom = row.bottom }, 0x00a39890, small_font, line | Win32.dt_end_ellipsis);
-    const folder_area = Rect{ .left = table_folder_left, .top = row.top, .right = table_folder_right, .bottom = row.bottom };
+    const folder_area = Rect{ .left = table_folder_left, .top = row.top, .right = if (game.has_trophies) row.right - 76 else table_folder_right, .bottom = row.bottom };
     text(dc, &game.folder, @intCast(game.folder_length), folder_area, 0x007e746d, small_font, line | folderEllipsis(dc, game.folder[0..game.folder_length], folder_area));
     if (hovered) {
         const remove = recentRemoveRect(slot);
@@ -1924,6 +2007,10 @@ fn loadGameIcon(folder: []const u16) Win32.Bitmap {
 
     var source: Win32.GdiPlusImage = null;
     if (Win32.GdipCreateBitmapFromFile(@ptrCast(&path), &source) != 0) return null;
+    return thumbnailForIcon(source);
+}
+
+fn thumbnailForIcon(source: Win32.GdiPlusImage) Win32.Bitmap {
     const source_image = source orelse return null;
     defer _ = Win32.GdipDisposeImage(source_image);
 
@@ -1970,6 +2057,8 @@ fn loadRecentGame(folder: []const u16) ?RecentGame {
     }
     if (game.title_length == 0) game.title_length = fallbackFolderTitle(folder, &game.title);
     game.icon = loadGameIcon(folder);
+    var trophy_path: [4096]u8 = undefined;
+    game.has_trophies = game.identifier_length == 9 and trophies.exists(app_io, TrophyHost.utf8(&trophy_path, folder));
     return game;
 }
 

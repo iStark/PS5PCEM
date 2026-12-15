@@ -5211,11 +5211,21 @@ fn recognizePlanarVideoPass(
     target_width: u32,
     target_height: u32,
     descriptors: []const gpu.ImageDescriptor,
+    samplers: []const gpu.resources.SamplerDescriptor,
 ) ?PlanarVideoPass {
     if (target_width == 0 or target_height == 0 or
         (descriptors.len != 2 and descriptors.len != 3))
     {
         return null;
+    }
+
+    // The replacement shader shares normalized UVs between Y and the
+    // half-resolution chroma planes. With pixel coordinates (Gothic II)
+    // the guest shader scales each lookup separately. Keep both of its
+    // stages, including any crop or letterboxing of the decoder surface.
+    if (samplers.len != descriptors.len) return null;
+    for (samplers) |sampler| {
+        if (sampler.unnormalized_coordinates) return null;
     }
 
     var luma_index: ?usize = null;
@@ -27124,6 +27134,7 @@ pub const Renderer = struct {
             descriptor.width,
             descriptor.height,
             graphics_resources.descriptors[0..fragment_image_count],
+            graphics_resources.samplers[0..fragment_image_count],
         );
         const planar_video_pass = if (planar_video) |video| video.fills_target else false;
         if (planar_video) |video| {
@@ -44428,7 +44439,9 @@ test "planar video recognizes padded I420 and NV12 decoder surfaces" {
     i420_planes[2] = i420_planes[1];
     i420_planes[2].address = 0x30_0000;
 
-    const padded = recognizePlanarVideoPass(1920, 1080, &i420_planes).?;
+    const normalized = try gpu.resources.decodeSamplerDescriptor(&.{ 0, 0, 0, 0 });
+    const samplers = [_]gpu.resources.SamplerDescriptor{normalized} ** 3;
+    const padded = recognizePlanarVideoPass(1920, 1080, &i420_planes, &samplers).?;
     try std.testing.expectEqualStrings("I420", padded.layoutName());
     try std.testing.expect(padded.fills_target);
     try std.testing.expectEqual(@as(u32, 1920), padded.source_width);
@@ -44437,10 +44450,15 @@ test "planar video recognizes padded I420 and NV12 decoder surfaces" {
 
     var nv12 = [_]gpu.ImageDescriptor{ i420_planes[0], i420_planes[1] };
     nv12[1].unified_format = 14;
-    const nv12_pass = recognizePlanarVideoPass(1920, 1080, &nv12).?;
+    const nv12_pass = recognizePlanarVideoPass(1920, 1080, &nv12, samplers[0..2]).?;
     try std.testing.expectEqualStrings("NV12", nv12_pass.layoutName());
     try std.testing.expect(nv12_pass.chroma_v == null);
     try std.testing.expect(nv12_pass.fills_target);
+
+    const pixel = try gpu.resources.decodeSamplerDescriptor(&.{ 0x8000, 0xfff000, 0x1500000, 0 });
+    try std.testing.expect(recognizePlanarVideoPass(1920, 1080, &nv12, &.{ pixel, pixel }) == null);
+    try std.testing.expect(recognizePlanarVideoPass(1920, 1080, &nv12, &.{ normalized, pixel }) == null);
+    try std.testing.expect(recognizePlanarVideoPass(1920, 1080, &i420_planes, &.{ pixel, pixel, pixel }) == null);
 
     i420_planes[0].width = 1344;
     i420_planes[0].height = 720;
@@ -44451,7 +44469,7 @@ test "planar video recognizes padded I420 and NV12 decoder surfaces" {
     i420_planes[2].width = 672;
     i420_planes[2].height = 360;
     i420_planes[2].pitch = 672;
-    const scaled = recognizePlanarVideoPass(1920, 1080, &i420_planes).?;
+    const scaled = recognizePlanarVideoPass(1920, 1080, &i420_planes, &samplers).?;
     try std.testing.expectEqual(@as(u32, 1280), scaled.source_width);
     try std.testing.expectEqual(@as(u32, 720), scaled.source_height);
 
@@ -44464,7 +44482,7 @@ test "planar video recognizes padded I420 and NV12 decoder surfaces" {
     i420_planes[2].width = 1088;
     i420_planes[2].height = 540;
     i420_planes[2].pitch = 1088;
-    const embedded = recognizePlanarVideoPass(1920, 1080, &i420_planes).?;
+    const embedded = recognizePlanarVideoPass(1920, 1080, &i420_planes, &samplers).?;
     try std.testing.expect(!embedded.fills_target);
     try std.testing.expectEqual(@as(u32, 2176), embedded.source_width);
 }
