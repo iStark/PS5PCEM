@@ -285,6 +285,7 @@ pub const DrawResources = struct {
             128, 161 => 61, // R8_UNORM
             129 => 49, // R8G8_UNORM
             130 => 28, // R8G8B8A8_UNORM
+            133 => 85, // B5G6R5_UNORM
             136 => 115, // B4G4R4A4_UNORM; component mapping restores guest XYZW.
             169, 170 => 71,
             171, 172 => 74,
@@ -338,7 +339,7 @@ pub const DrawResources = struct {
         // Float, narrow and packed formats have no sRGB DXGI variants; adding one
         // to their enum does not select a gamma-decoding view.
         if (sampler.force_srgb and (format == 10 or format == 24 or format == 54 or format == 41 or format == 34 or
-            format == 56 or format == 61 or format == 49 or format == 115 or format == 63 or format == 58 or
+            format == 56 or format == 61 or format == 49 or format == 85 or format == 115 or format == 63 or format == 58 or
             format == 51 or format == 35 or format == 37 or format == 31 or format == 16 or format == 11 or
             format == 13 or format == 2 or format == 95 or format == 96)) return error.GraphicsSamplerModeNotImplemented;
         if (sampler.trunc_coordinates or sampler.filter_mode != 0 or sampler.maximum_anisotropy > 4 or
@@ -436,10 +437,10 @@ pub const DrawResources = struct {
             const mapped: u32 = switch (select) {
                 0 => 4,
                 1 => 5,
-                // Guest 4_4_4_4 assigns X/Y/Z/W from low to high bits.
-                // DXGI B4G4R4A4 exposes those bits as B/G/R/A. Keep the
-                // original packed bytes and compensate in the SRV mapping.
-                4...7 => if (format == 115) ([_]u32{ 2, 1, 0, 3 })[select - 4] else select - 4,
+                // Guest 5_6_5 and 4_4_4_4 assign X/Y/Z from low to high bits.
+                // Both DXGI views expose them as B/G/R. Keep the original
+                // packed bytes and compensate in the SRV mapping.
+                4...7 => if (format == 85 or format == 115) ([_]u32{ 2, 1, 0, 3 })[select - 4] else select - 4,
                 else => return error.InvalidTextureComponent,
             };
             components |= mapped << @intCast(i * 3);

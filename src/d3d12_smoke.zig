@@ -2471,14 +2471,14 @@ fn guestMrtProbe(allocator: std.mem.Allocator, vertex: []const u32, fragment: []
     };
     // Rotate native formats through slot zero and the extra attachments at the
     // same guest addresses. This also checks batching/PSO/resource cache keys.
-    for (0..4) |rotation| for ([_]usize{ 1, 8 }) |batch_limit| {
+    for (0..5) |rotation| for ([_]usize{ 1, 8 }) |batch_limit| {
         try renderer.device.attachmentCache(batch_limit == 1);
         var state = initial_state;
         var program: std.ArrayList(u32) = .empty;
         defer program.deinit(allocator);
         for (0..5) |slot| {
             const reg: u32 = @intCast(slot);
-            const kind = (slot + rotation) % 4;
+            const kind = (slot + rotation) % 5;
             const address = 0x2000 + reg * 0x8000;
             try state.writeRegister(.context, 0x318 + reg * 15, address >> 8);
             try state.writeRegister(.context, 0x319 + reg * 15, 8);
@@ -2486,7 +2486,8 @@ fn guestMrtProbe(allocator: std.mem.Allocator, vertex: []const u32, fragment: []
                 0 => 10 << 2,
                 1 => (5 << 2) | (7 << 8),
                 2 => (10 << 2) | (1 << 8),
-                else => (12 << 2) | (7 << 8),
+                3 => (12 << 2) | (7 << 8),
+                else => (11 << 2) | (7 << 8),
             });
             try state.writeRegister(.context, 0x390 + reg, 0);
             try state.writeRegister(.context, 0x3b0 + reg, (64 << 14) | 36);
@@ -2517,11 +2518,12 @@ fn guestMrtProbe(allocator: std.mem.Allocator, vertex: []const u32, fragment: []
             const expected = try allocator.alloc(u8, backing.len);
             defer allocator.free(expected);
             @memset(expected, 0);
-            const value: []const u8 = switch ((slot + rotation) % 4) {
+            const value: []const u8 = switch ((slot + rotation) % 5) {
                 0 => &.{ 0, 255, 0, 255 },
                 1 => &.{ 0, 0xc0, 0, 0x44 }, // half(-2), half(4), after two additive writes.
                 2 => &.{ 0x81, 0, 0x7f, 0x7f },
-                else => &.{ 0, 0xc0, 0, 0x44, 0, 0x38, 0, 0x3c }, // half(-2, 4, 0.5, 1)
+                3 => &.{ 0, 0xc0, 0, 0x44, 0, 0x38, 0, 0x3c }, // half(-2, 4, 0.5, 1)
+                else => &.{ 0, 0, 0x80, 0xbf, 0, 0, 0, 0x40 }, // float(-1, 2), no blending.
             };
             for (0..37) |y| for (0..65) |x| {
                 if (coverage[(y * 72 + x) * 4] != 255) continue;
@@ -2531,7 +2533,7 @@ fn guestMrtProbe(allocator: std.mem.Allocator, vertex: []const u32, fragment: []
             if (!std.mem.eql(u8, backing, expected)) return error.MrtMixedFormatMismatch;
         }
     };
-    std.debug.print("PASS 2/5/8 simultaneous targets, mixed RGBA8 UNORM/SNORM and RG16/RGBA16 float, independent masks/blends, exactly-once depth/stencil, immediate/grouped writes, padding and alias rejection\n", .{});
+    std.debug.print("PASS 2/5/8 simultaneous targets, mixed RGBA8 UNORM/SNORM and RG16/RGBA16/RG32 float, independent masks/blends, exactly-once depth/stencil, immediate/grouped writes, padding and alias rejection\n", .{});
 }
 
 fn guestR8TargetProbe(allocator: std.mem.Allocator, vertex: []const u32, fragment: []const u32) !void {
@@ -2668,8 +2670,9 @@ fn guestPackedTargetProbe(allocator: std.mem.Allocator, vertex: []const u32) !vo
         // must change those same texels and preserve every padding byte.
         const coverage = try allocator.dupe(u8, backing);
         defer allocator.free(coverage);
-        for ([_]u32{ 9 << 2, (6 << 2) | (7 << 8) }, [_]u32{
+        for ([_]u32{ 9 << 2, (9 << 2) | (1 << 11), (6 << 2) | (7 << 8) }, [_]u32{
             1023 | (767 << 10) | (256 << 20) | (3 << 30),
+            256 | (767 << 10) | (1023 << 20) | (3 << 30),
             0x3c0 | (0x3a0 << 11) | (0x1a0 << 22),
         }) |info, encoded| {
             try state.writeRegister(.context, 0x31c, info);
@@ -2694,15 +2697,30 @@ fn guestPackedTargetProbe(allocator: std.mem.Allocator, vertex: []const u32) !vo
                 }
                 return error.PackedTargetMismatch;
             }
-            if (info == 9 << 2) {
+            if ((info & 0x7c) == 9 << 2) {
                 var staged = try d3d12.surfaces.Staged.read(allocator, memory.access(), 0x10000, layout);
                 defer staged.deinit();
-                try d3d12.surfaces.convertScanout(staged.pixels, 0x8100_0000_2200_0000);
+                try d3d12.surfaces.convertScanout(staged.pixels, if (info & (1 << 11) != 0) 0x8100_0000_0000_0000 else 0x8100_0000_2200_0000);
                 if (!std.mem.eql(u8, staged.pixels[(18 * 65 + 32) * 4 ..][0..4], &.{ 255, 191, 64, 255 })) return error.PackedScanoutMismatch;
             }
         }
+        try state.writeRegister(.context, 0x31c, (16 << 2) | (2 << 11));
+        const narrow = try d3d12.surfaces.colorLayout(gpu.resources.decodeColorTarget(&state, 0, 15).?);
+        const narrow_bytes = memory.data[0x10000..][0..@intCast(narrow.required_source_bytes)];
+        @memset(narrow_bytes, 0xa7);
+        try renderer.draw(&state, packet);
+        const expected = try allocator.alloc(u8, narrow_bytes.len);
+        defer allocator.free(expected);
+        @memset(expected, 0xa7);
+        for (0..37) |y| for (0..65) |x| {
+            const pos: usize = @intCast(try layout.sourceByteOffset(@intCast(x), @intCast(y), 0));
+            if (coverage[pos] != 255) continue;
+            const dst: usize = @intCast(try narrow.sourceByteOffset(@intCast(x), @intCast(y), 0));
+            std.mem.writeInt(u16, expected[dst..][0..2], 8 | (47 << 5) | (31 << 11), .little);
+        };
+        if (!std.mem.eql(u8, narrow_bytes, expected)) return error.Bgr565TargetMismatch;
     }
-    std.debug.print("PASS RGB10A2/R11G11B10 render and readback across six guest layouts, SDR scanout and preserved padding\n", .{});
+    std.debug.print("PASS RGB10A2/BGR10A2/R11G11B10/BGR565 render and readback across six guest layouts, SDR scanout and preserved padding\n", .{});
 }
 
 fn guestDepthBiasProbe(allocator: std.mem.Allocator, vertex: []const u32, fragment: []const u32) !void {
@@ -3411,7 +3429,7 @@ fn guestSurfaceProbe(allocator: std.mem.Allocator, vertex: []const u32, fragment
     try state.writeRegister(.context, 0x1e0, (1 << 30) | 8); // src * destination color.
     const bgra_target = gpu.resources.decodeColorTarget(&state, 0, 15).?;
     const bgra_layout = try d3d12.surfaces.colorLayout(bgra_target);
-    var logical = try d3d12.surfaces.Staged.readColor(allocator, null, null, memory.access(), bgra_target.address, bgra_layout, null, true, null);
+    var logical = try d3d12.surfaces.Staged.readColor(allocator, null, null, memory.access(), bgra_target.address, bgra_layout, null, .bgra8, null);
     defer logical.deinit();
     for (0..259 * 145) |i| logical.pixels[i * 4 ..][0..4].* = .{ 51, 102, 153, 255 };
     try logical.write(memory.access());
@@ -4393,14 +4411,14 @@ fn guestPackedImageProbe(allocator: std.mem.Allocator, memory: *GraphicsMemory, 
     // every target byte. Include the exact 256x128 tiled Raiden descriptor
     // shape as well as odd rows that require padded D3D12 upload footprints.
     const mappings = [_][4]u8{ .{ 4, 5, 6, 7 }, .{ 6, 5, 4, 7 }, .{ 7, 4, 5, 6 }, .{ 1, 6, 0, 7 } };
-    for ([_][2]u32{ .{ 13, 9 }, .{ 256, 128 } }) |extent| for ([_]gpu.resources.TileMode{ .linear, .standard_4kb }) |mode| for (mappings) |selectors| for ([_]u32{ 0, 1 }) |filter| {
+    for ([_]u16{ 133, 136 }) |packed_format| for ([_][2]u32{ .{ 13, 9 }, .{ 256, 128 } }) |extent| for ([_]gpu.resources.TileMode{ .linear, .standard_4kb }) |mode| for (mappings) |selectors| for ([_]u32{ 0, 1 }) |filter| {
         const width = extent[0];
         const height = extent[1];
         var components: u32 = 0;
         for (selectors, 0..) |select, i| components |= @as(u32, select) << @intCast(i * 3);
         var packed_target: [0x3000]u8 = undefined;
-        for ([_]u16{ 136, 56 }) |format| {
-            const words = [_]u32{ 0x100, (@as(u32, format) << 20) | (((width - 1) & 3) << 30), ((width - 1) >> 2) | ((height - 1) << 14), (9 << 28) | (if (format == 136) components else 0xfac) | (@as(u32, @intFromEnum(mode)) << 20), 0, 0, 0, 0 };
+        for ([_]u16{ packed_format, 56 }) |format| {
+            const words = [_]u32{ 0x100, (@as(u32, format) << 20) | (((width - 1) & 3) << 30), ((width - 1) >> 2) | ((height - 1) << 14), (9 << 28) | (if (format == packed_format) components else 0xfac) | (@as(u32, @intFromEnum(mode)) << 20), 0, 0, 0, 0 };
             for (words, 0..) |word, i| try state.writeRegister(.shader, 0x00c + @as(u32, @intCast(i)), word);
             try state.writeRegister(.shader, 0x014, 2 | (2 << 3) | (2 << 6));
             try state.writeRegister(.shader, 0x016, (filter << 20) | (filter << 22));
@@ -4409,15 +4427,19 @@ fn guestPackedImageProbe(allocator: std.mem.Allocator, memory: *GraphicsMemory, 
             const pixels = try allocator.alloc(u8, @intCast(layout.staging_bytes));
             defer allocator.free(pixels);
             for (0..height) |y| for (0..width) |x| {
-                const nibbles = [_]u8{ @intCast(x % 16), @intCast((y + 3) % 16), @intCast((x + y + 7) % 16), @intCast((x * 3 + y * 5 + 1) % 16) };
-                if (format == 136) {
-                    const packed_value = @as(u16, nibbles[0]) | (@as(u16, nibbles[1]) << 4) | (@as(u16, nibbles[2]) << 8) | (@as(u16, nibbles[3]) << 12);
+                const limits: [4]u16 = if (packed_format == 133) .{ 31, 63, 31, 1 } else .{ 15, 15, 15, 15 };
+                const channels = [_]u16{ @intCast(x & limits[0]), @intCast((y + 3) & limits[1]), @intCast((x + y + 7) & limits[2]), if (packed_format == 133) 1 else @intCast((x * 3 + y * 5 + 1) % 16) };
+                if (format == packed_format) {
+                    const packed_value = if (format == 133)
+                        channels[0] | (channels[1] << 5) | (channels[2] << 11)
+                    else
+                        channels[0] | (channels[1] << 4) | (channels[2] << 8) | (channels[3] << 12);
                     std.mem.writeInt(u16, pixels[(y * width + x) * 2 ..][0..2], packed_value, .little);
                 } else {
                     for (selectors, 0..) |select, i| pixels[(y * width + x) * 4 + i] = switch (select) {
                         0 => 0,
                         1 => 255,
-                        else => nibbles[select - 4] * 17,
+                        else => @intCast((channels[select - 4] * 255 + limits[select - 4] / 2) / limits[select - 4]),
                     };
                 }
             };
@@ -4429,7 +4451,7 @@ fn guestPackedImageProbe(allocator: std.mem.Allocator, memory: *GraphicsMemory, 
             @memset(memory.data[0x2000..0x5000], 0);
             _ = try executor.execute(&.{ command(gpu.pm4.draw_index_auto, 2), 3, 2 });
             if (!std.mem.eql(u8, before, backing)) return error.PackedImageSourceModified;
-            if (format == 136) packed_target = memory.data[0x2000..0x5000].* else {
+            if (format == packed_format) packed_target = memory.data[0x2000..0x5000].* else {
                 for (memory.data[0x2000..0x5000], packed_target, 0..) |expected, actual, i| if (@abs(@as(i16, actual) - expected) > 1) {
                     std.debug.print("Packed image extent={any} tile={f} selectors={any} filter={d} byte={d}: {d} expected {d}\n", .{ extent, mode, selectors, filter, i, actual, expected });
                     return error.PackedImageSamplingMismatch;
@@ -4446,7 +4468,7 @@ fn guestPackedImageProbe(allocator: std.mem.Allocator, memory: *GraphicsMemory, 
     if (!std.mem.eql(u8, &before, memory.data[0x2000..0x5000])) return error.RejectedPackedImageModifiedTarget;
     try state.writeRegister(.shader, 0x014, 2 | (2 << 3) | (2 << 6));
     try state.writeRegister(.shader, 0x016, 0);
-    std.debug.print("PASS RGBA4444: 32 packed/RGBA8 GPU comparisons, linear/tiled odd rows and Raiden extent, component selectors/constants, alpha, point/linear filtering, source preservation and sRGB rejection\n", .{});
+    std.debug.print("PASS RGB565 and RGBA4444: 64 packed/RGBA8 GPU comparisons, linear/tiled odd rows, component selectors/constants, alpha, point/linear filtering and source preservation\n", .{});
 }
 
 fn guestNarrowImageProbe(allocator: std.mem.Allocator, memory: *GraphicsMemory, state: *gpu.State, executor: *gpu.DcbExecutor, renderer: *d3d12.Renderer) !void {

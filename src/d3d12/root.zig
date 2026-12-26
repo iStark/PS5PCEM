@@ -406,7 +406,7 @@ pub const Device = struct {
         for (buffers) |buffer| if (buffer.size == 0 or buffer.size % 4 != 0 or buffer.size > 256 * 1024 * 1024) return error.InvalidArgument;
         for (images) |image| {
             if (image.size != try sampledImageMipChainSize(image.width, image.height, image.format, image.layers, image.dimension, image.mip_levels) or image.srgb > 1 or
-                ((image.format == 10 or image.format == 24 or image.format == 54 or image.format == 41 or image.format == 34 or image.format == 56 or image.format == 61 or image.format == 62 or image.format == 49 or image.format == 115 or image.format == 95 or image.format == 96) and image.srgb != 0) or
+                ((image.format == 10 or image.format == 24 or image.format == 54 or image.format == 41 or image.format == 34 or image.format == 56 or image.format == 61 or image.format == 62 or image.format == 49 or image.format == 85 or image.format == 115 or image.format == 95 or image.format == 96) and image.srgb != 0) or
                 image.address_u < 1 or image.address_u > 5 or image.address_v < 1 or image.address_v > 5 or
                 image.address_w < 1 or image.address_w > 5 or image.filter & ~@as(u32, 0x15) != 0 or
                 !std.math.isFinite(image.min_lod) or !std.math.isFinite(image.max_lod) or !std.math.isFinite(image.lod_bias) or
@@ -466,9 +466,10 @@ pub fn rgbaSize(width: u32, height: u32) Error!usize {
 pub fn colorSize(width: u32, height: u32, format: u32) Error!usize {
     const rgba = try rgbaSize(width, height);
     const size = switch (format) {
-        10 => rgba * 2, // R16G16B16A16_FLOAT
+        10, 16 => rgba * 2, // R16G16B16A16_FLOAT, R32G32_FLOAT
         2 => rgba * 4, // R32G32B32A32_FLOAT
         61 => rgba / 4, // R8_UNORM
+        85 => rgba / 2, // B5G6R5_UNORM
         24, 26, 28, 29, 31, 34 => rgba,
         else => return error.InvalidArgument,
     };
@@ -522,7 +523,7 @@ pub fn sampledImageSize(width: u32, height: u32, format: u32) Error!usize {
     if (format == 11 or format == 13 or format == 16) return rgba * 2;
     if (format == 2) return rgba * 4;
     if (format == 61 or format == 62 or format == 63) return rgba / 4;
-    if (format == 56 or format == 54 or format == 49 or format == 115 or format == 58 or format == 51) return rgba / 2;
+    if (format == 56 or format == 54 or format == 49 or format == 85 or format == 115 or format == 58 or format == 51) return rgba / 2;
     // Native BC base dimensions must be whole 4x4 blocks. Smaller mip levels
     // will need a separate subresource path; never pad and change guest UVs.
     if (width % 4 != 0 or height % 4 != 0) return error.InvalidArgument;
@@ -581,17 +582,19 @@ test "depth footprints accept only native D16 and D32 planes" {
     try std.testing.expectError(error.InvalidArgument, depthSize(0, 37, 40));
 }
 
-test "color footprints preserve half-float storage and reject undersized draw buffers" {
+test "color footprints preserve eight-byte float formats and reject undersized draw buffers" {
     try std.testing.expectEqual(@as(usize, 65 * 37 * 8), try colorSize(65, 37, 10));
     try std.testing.expectEqual(@as(usize, 65 * 37 * 8), try sampledImageSize(65, 37, 10));
     try std.testing.expectError(error.InvalidArgument, colorSize(16384, 16384, 10));
     try std.testing.expectError(error.InvalidArgument, colorSize(65, 37, 11));
     var draw = try Draw.fullTarget(1, 1);
-    draw.color_format = 10;
     const module = [_]u32{ 0x07230203, 0, 0, 0, 0 };
     var pixels: [8]u8 = @splat(0);
-    try Device.validateDraw(&module, &module, draw, &.{}, &.{}, &.{}, &pixels, &.{});
-    try std.testing.expectError(error.InvalidArgument, Device.validateDraw(&module, &module, draw, &.{}, &.{}, &.{}, pixels[0..4], &.{}));
+    for ([_]u32{ 10, 16 }) |format| {
+        draw.color_format = format;
+        try Device.validateDraw(&module, &module, draw, &.{}, &.{}, &.{}, &pixels, &.{});
+        try std.testing.expectError(error.InvalidArgument, Device.validateDraw(&module, &module, draw, &.{}, &.{}, &.{}, pixels[0..4], &.{}));
+    }
 }
 
 test "volume footprints shrink depth per mip and bound native 3D formats" {

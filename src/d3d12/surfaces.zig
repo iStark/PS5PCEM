@@ -17,8 +17,7 @@ pub fn colorLayout(target: gpu.resources.ColorTarget) !gpu.SurfaceLayout {
         return error.UnsupportedRenderTargetLayout;
     // A 2D array may expose just one slice. The CB view selects that
     // slice, while DEPTH describes the allocation behind it.
-    if (target.component_swap > 1 or
-        target.samples_log2 != 0 or target.fragments_log2 != 0 or target.mip_level > target.maximum_mip or
+    if (target.samples_log2 != 0 or target.fragments_log2 != 0 or target.mip_level > target.maximum_mip or
         target.resource_type > 2 or (target.resource_type == 0 and target.depth > 1) or
         (target.resource_type == 1 and target.depth > 1 and (target.depth > 2048 or target.last_array_slice >= target.depth)) or
         (target.resource_type != 2 and (target.base_array_slice != target.last_array_slice or target.last_array_slice >= 2048)) or
@@ -39,15 +38,19 @@ pub fn colorLayout(target: gpu.resources.ColorTarget) !gpu.SurfaceLayout {
 pub fn colorFormat(target: gpu.resources.ColorTarget) !u32 {
     const format: u32 = switch (target.format) {
         1 => if (target.number_type == 0 and target.component_swap == 0) 61 else return error.UnsupportedRenderTargetLayout, // R8_UNORM
-        10 => switch (target.number_type) {
+        10 => if (target.component_swap > 1) return error.UnsupportedRenderTargetLayout else switch (target.number_type) {
             0 => 28, // R8G8B8A8_UNORM
             1 => 31, // R8G8B8A8_SNORM
             6 => 29, // R8G8B8A8_UNORM_SRGB; native RTV encodes RGB after linear blending.
             else => return error.UnsupportedRenderTargetLayout,
         },
         5 => if (target.number_type == 7 and target.component_swap == 0) 34 else return error.UnsupportedRenderTargetLayout, // R16G16_FLOAT
+        // For three components COMP_SWAP=2 places B in the low bits and R
+        // in the high bits, matching the native B5G6R5 render target.
+        16 => if (target.number_type == 0 and target.component_swap == 2) 85 else return error.UnsupportedRenderTargetLayout,
+        11 => if (target.number_type == 7 and target.component_swap == 0) 16 else return error.UnsupportedRenderTargetLayout, // R32G32_FLOAT
         12 => if (target.number_type == 7 and target.component_swap == 0) 10 else return error.UnsupportedRenderTargetLayout, // R16G16B16A16_FLOAT
-        9 => if (target.number_type == 0 and target.component_swap == 0) 24 else return error.UnsupportedRenderTargetLayout, // R10G10B10A2_UNORM
+        9 => if (target.number_type == 0 and target.component_swap <= 1) 24 else return error.UnsupportedRenderTargetLayout, // R10G10B10A2_UNORM
         6 => if (target.number_type == 7 and target.component_swap == 0) 26 else return error.UnsupportedRenderTargetLayout, // R11G11B10_FLOAT
         // DATA_FORMAT_32_32_32_32 + NUMBER_FORMAT_FLOAT. Tiny exposure and
         // luminance targets feed the final tonemap; the native RGBA32F texel
@@ -64,7 +67,7 @@ pub fn colorFormat(target: gpu.resources.ColorTarget) !u32 {
 
 /// DCC keys accompany the colour layout; null for an uncompressed target.
 /// A target with dcc_enabled set but no metadata address was never
-/// compressed — there is nothing to resolve, so it is treated as plain
+/// compressed вЂ” there is nothing to resolve, so it is treated as plain
 /// texels rather than rejected outright.
 pub fn colorDcc(target: gpu.resources.ColorTarget) ?Dcc {
     if (!target.dcc_enabled or target.dcc_address == 0) return null;
@@ -698,7 +701,7 @@ pub const Staged = struct {
     cache: ?*surface_cache.Cache = null,
     dcc: ?Dcc = null,
     cmask: ?Cmask = null,
-    swap_red_blue: bool = false,
+    channel_swap: ChannelSwap = .none,
     allocator: ?std.mem.Allocator = null,
 
     pub fn read(allocator: std.mem.Allocator, memory: anytype, address: u64, layout: gpu.SurfaceLayout) !Staged {
@@ -710,13 +713,13 @@ pub const Staged = struct {
     }
 
     pub fn readCached(allocator: std.mem.Allocator, pool: ?*staging.Pool, cache: ?*surface_cache.Cache, memory: anytype, address: u64, layout: gpu.SurfaceLayout) !Staged {
-        return readColor(allocator, pool, cache, memory, address, layout, null, false, null);
+        return readColor(allocator, pool, cache, memory, address, layout, null, .none, null);
     }
 
     /// Reads a surface, resolving DCC fast clears first when `dcc` is set.
-    pub fn readColor(allocator: std.mem.Allocator, pool: ?*staging.Pool, cache: ?*surface_cache.Cache, memory: anytype, address: u64, layout: gpu.SurfaceLayout, dcc: ?Dcc, swap_red_blue: bool, cmask: ?Cmask) !Staged {
+    pub fn readColor(allocator: std.mem.Allocator, pool: ?*staging.Pool, cache: ?*surface_cache.Cache, memory: anytype, address: u64, layout: gpu.SurfaceLayout, dcc: ?Dcc, channel_swap: ChannelSwap, cmask: ?Cmask) !Staged {
         try validate(layout, address);
-        if (swap_red_blue and layout.block.bytes_per_element != 4) return error.UnsupportedRenderTargetLayout;
+        if (channel_swap != .none and layout.block.bytes_per_element != 4) return error.UnsupportedRenderTargetLayout;
         var backing_lease = try staging.Lease.alloc(allocator, pool, @intCast(layout.required_source_bytes));
         errdefer backing_lease.deinit();
         var pixel_lease = try staging.Lease.alloc(allocator, pool, @intCast(layout.staging_bytes));
@@ -731,8 +734,8 @@ pub const Staged = struct {
             try metadata.expand(keys, layout, backing);
         }
         if (cache) |c| try c.detile(address, layout, backing, pixels) else try layout.detile(backing, pixels);
-        if (swap_red_blue) swapChannels(pixels);
-        return .{ .backing_lease = backing_lease, .pixel_lease = pixel_lease, .layout = layout, .address = address, .backing = backing, .pixels = pixels, .cache = cache, .dcc = dcc, .cmask = cmask, .swap_red_blue = swap_red_blue, .allocator = allocator };
+        channel_swap.apply(pixels);
+        return .{ .backing_lease = backing_lease, .pixel_lease = pixel_lease, .layout = layout, .address = address, .backing = backing, .pixels = pixels, .cache = cache, .dcc = dcc, .cmask = cmask, .channel_swap = channel_swap, .allocator = allocator };
     }
 
     fn expandDcc(allocator: std.mem.Allocator, dcc: Dcc, memory: anytype, backing: []u8) !void {
@@ -757,8 +760,8 @@ pub const Staged = struct {
         const cmask_keys = if (self.cmask) |metadata| try metadata.read(self.allocator.?, memory) else null;
         defer if (cmask_keys) |keys| self.allocator.?.free(keys);
         if (self.cmask) |metadata| try metadata.expand(cmask_keys.?, self.layout, self.backing);
-        if (self.swap_red_blue) swapChannels(self.pixels);
-        defer if (self.swap_red_blue) swapChannels(self.pixels);
+        self.channel_swap.apply(self.pixels);
+        defer self.channel_swap.apply(self.pixels);
         if (self.cache) |c| try c.tile(self.address, self.layout, self.pixels, self.backing) else try self.layout.tile(self.pixels, self.backing);
         if (!memory.write(memory.context, self.address, self.backing)) return error.GuestWriteFailed;
         if (self.dcc) |metadata| try publishDcc(self.allocator.?, metadata, memory, self.backing.len);
@@ -772,10 +775,55 @@ pub const Staged = struct {
     }
 };
 
-fn swapChannels(pixels: []u8) void {
-    std.debug.assert(pixels.len % 4 == 0);
-    var offset: usize = 0;
-    while (offset < pixels.len) : (offset += 4) std.mem.swap(u8, &pixels[offset], &pixels[offset + 2]);
+/// Native RTVs always see logical RGBA. Convert to and from guest order
+/// at the staging boundary, independently of VideoOut's display view.
+pub const ChannelSwap = enum {
+    none,
+    bgra8,
+    bgr10a2,
+
+    pub fn fromTarget(target: gpu.resources.ColorTarget) ChannelSwap {
+        if (target.component_swap != 1) return .none;
+        return if (target.format == 9) .bgr10a2 else .bgra8;
+    }
+
+    fn apply(self: ChannelSwap, pixels: []u8) void {
+        if (self == .none) return;
+        std.debug.assert(pixels.len % 4 == 0);
+        var offset: usize = 0;
+        while (offset < pixels.len) : (offset += 4) {
+            const texel = pixels[offset..][0..4];
+            if (self == .bgra8) {
+                std.mem.swap(u8, &texel[0], &texel[2]);
+            } else {
+                // Swap the two 10-bit fields without changing green or alpha.
+                const word = std.mem.readInt(u32, texel, .little);
+                const diff = (word ^ (word >> 20)) & 0x3ff;
+                std.mem.writeInt(u32, texel, word ^ diff ^ (diff << 20), .little);
+            }
+        }
+    }
+};
+
+test "BGR10A2 render targets swap ten-bit channels exactly in both directions" {
+    var target = std.mem.zeroes(gpu.resources.ColorTarget);
+    target.format = 9;
+    target.component_swap = 1;
+    try std.testing.expectEqual(@as(u32, 24), try colorFormat(target));
+    const swap = ChannelSwap.fromTarget(target);
+    for (0..1024) |code| {
+        const r: u32 = @intCast(code);
+        const b = (r * 13 + 19) % 1024;
+        const green_alpha = ((1023 - r) << 10) | ((r % 4) << 30);
+        const guest = b | green_alpha | (r << 20);
+        var pixel = std.mem.toBytes(std.mem.nativeToLittle(u32, guest));
+        swap.apply(&pixel);
+        try std.testing.expectEqual(r | green_alpha | (b << 20), std.mem.readInt(u32, &pixel, .little));
+        swap.apply(&pixel);
+        try std.testing.expectEqual(guest, std.mem.readInt(u32, &pixel, .little));
+    }
+    target.component_swap = 2;
+    try std.testing.expectError(error.UnsupportedRenderTargetLayout, colorFormat(target));
 }
 
 test "color layout derives tiled and absent linear pitches without accepting compression" {
@@ -807,6 +855,54 @@ test "color layout derives tiled and absent linear pitches without accepting com
     try std.testing.expectError(error.ArithmeticOverflow, colorLayout(target));
     try std.testing.expectError(error.UnsupportedScanoutLayout, scanoutLayout(65, 37, 72, 2));
     try std.testing.expectError(error.InvalidPitch, scanoutLayout(65, 37, 64, 1));
+}
+
+test "B5G6R5 uses a two-byte native texel only for the matching UNORM channel order" {
+    var target = std.mem.zeroes(gpu.resources.ColorTarget);
+    target.width = 256;
+    target.height = 256;
+    target.depth = 1;
+    target.resource_type = 1;
+    target.tile_mode = .standard_4kb;
+    target.format = 16;
+    target.component_swap = 2;
+    try std.testing.expectEqual(@as(u32, 85), try colorFormat(target));
+    try std.testing.expectEqual(ChannelSwap.none, ChannelSwap.fromTarget(target));
+    try std.testing.expectEqual(@as(u64, 256 * 256 * 2), (try colorLayout(target)).staging_bytes);
+    for ([_]u2{ 0, 1, 3 }) |order| {
+        target.component_swap = order;
+        try std.testing.expectError(error.UnsupportedRenderTargetLayout, colorLayout(target));
+    }
+    target.component_swap = 2;
+    target.number_type = 6;
+    try std.testing.expectError(error.UnsupportedRenderTargetLayout, colorLayout(target));
+    target.number_type = 0;
+    target.dcc_enabled = true;
+    try std.testing.expectError(error.UnsupportedRenderTargetLayout, colorLayout(target));
+}
+
+test "RG32F render target uses the full tiled texel and rejects incompatible views" {
+    var target = std.mem.zeroes(gpu.resources.ColorTarget);
+    target.address = 0x1200006000;
+    target.width = 32;
+    target.height = 32;
+    target.depth = 1;
+    target.resource_type = 1;
+    target.tile_mode = .standard_4kb;
+    target.format = 11;
+    target.number_type = 7;
+    try std.testing.expectEqual(@as(u32, 16), try colorFormat(target));
+    const layout = try colorLayout(target);
+    try std.testing.expectEqual(@as(u32, 8), layout.block.bytes_per_element);
+    try std.testing.expectEqual(@as(u64, 32 * 32 * 8), layout.staging_bytes);
+    target.number_type = 4;
+    try std.testing.expectError(error.UnsupportedRenderTargetLayout, colorLayout(target));
+    target.number_type = 7;
+    target.component_swap = 1;
+    try std.testing.expectError(error.UnsupportedRenderTargetLayout, colorLayout(target));
+    target.component_swap = 0;
+    target.dcc_enabled = true;
+    try std.testing.expectError(error.UnsupportedRenderTargetLayout, colorLayout(target));
 }
 
 test "color formats preserve signed and half-float encodings and reject their unsupported metadata" {

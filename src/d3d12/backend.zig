@@ -39,7 +39,7 @@ pub const DisplayBuffer = struct {
     tiling_mode: u32,
     pixel_format: u64,
 };
-const TargetKey = struct { address: u64, layout: gpu.SurfaceLayout, swap_red_blue: bool = false, native_format: u32 = 0, cmask: ?surfaces.Cmask = null };
+const TargetKey = struct { address: u64, layout: gpu.SurfaceLayout, channel_swap: surfaces.ChannelSwap = .none, native_format: u32 = 0, cmask: ?surfaces.Cmask = null };
 const PreparedDraw = struct {
     draw: native.Draw,
     indices: []u8,
@@ -932,7 +932,7 @@ pub const Renderer = struct {
         if ((state.readRegister(.context, 0) orelse 0) & ~@as(u32, 0x63) != 0) return error.DepthMetadataOperationNotImplemented;
         if (render.color_count != 0 and render.color_targets[0] == null) return error.SparseColorTargetsNotImplemented;
         const target = render.color_targets[0];
-        const color_key: ?TargetKey = if (target) |color| .{ .address = color.address, .layout = try surfaces.colorLayout(color), .swap_red_blue = color.component_swap == 1, .native_format = try surfaces.colorFormat(color), .cmask = try surfaces.Cmask.fromTarget(color, state) } else null;
+        const color_key: ?TargetKey = if (target) |color| .{ .address = color.address, .layout = try surfaces.colorLayout(color), .channel_swap = surfaces.ChannelSwap.fromTarget(color), .native_format = try surfaces.colorFormat(color), .cmask = try surfaces.Cmask.fromTarget(color, state) } else null;
         const extent: [2]u32 = if (color_key) |color| .{ color.layout.width, color.layout.height } else if (render.depth_target) |depth| .{ depth.width, depth.height } else return error.MissingAttachment;
         var extra_keys: [7]?TargetKey = @splat(null);
         var extra_dcc: [7]?surfaces.Dcc = @splat(null);
@@ -941,7 +941,7 @@ pub const Renderer = struct {
             const color = render.color_targets[slot] orelse return error.SparseColorTargetsNotImplemented;
             const layout = try surfaces.colorLayout(color);
             if (layout.width != extent[0] or layout.height != extent[1]) return error.MismatchedRenderTargetExtents;
-            extra_keys[slot - 1] = .{ .address = color.address, .layout = layout, .swap_red_blue = color.component_swap == 1, .native_format = try surfaces.colorFormat(color), .cmask = try surfaces.Cmask.fromTarget(color, state) };
+            extra_keys[slot - 1] = .{ .address = color.address, .layout = layout, .channel_swap = surfaces.ChannelSwap.fromTarget(color), .native_format = try surfaces.colorFormat(color), .cmask = try surfaces.Cmask.fromTarget(color, state) };
             extra_dcc[slot - 1] = surfaces.colorDcc(color);
         }
         // DB_RENDER_CONTROL retains the depth-bounds enable after a pass
@@ -1245,12 +1245,12 @@ pub const Renderer = struct {
                 self.profile.targets_ns +|= self.profile.now() -| targets_start;
             };
             var color: ?surfaces.Staged = null;
-            if (color_key) |key| color = try surfaces.Staged.readColor(self.allocator, &self.staging_pool, &self.conversion_cache, self.memory, key.address, key.layout, color_dcc, key.swap_red_blue, key.cmask);
+            if (color_key) |key| color = try surfaces.Staged.readColor(self.allocator, &self.staging_pool, &self.conversion_cache, self.memory, key.address, key.layout, color_dcc, key.channel_swap, key.cmask);
             errdefer if (color) |*value| value.deinit();
             var extra_colors: [7]?surfaces.Staged = @splat(null);
             errdefer for (&extra_colors) |*value| if (value.*) |*surface| surface.deinit();
             for (extra_keys, extra_dcc, 0..) |key, dcc, i| if (key) |value| {
-                extra_colors[i] = try surfaces.Staged.readColor(self.allocator, &self.staging_pool, &self.conversion_cache, self.memory, value.address, value.layout, dcc, value.swap_red_blue, value.cmask);
+                extra_colors[i] = try surfaces.Staged.readColor(self.allocator, &self.staging_pool, &self.conversion_cache, self.memory, value.address, value.layout, dcc, value.channel_swap, value.cmask);
             };
             var depth: ?surfaces.Staged = null;
             if (depth_key) |key| depth = try surfaces.Staged.readCached(self.allocator, &self.staging_pool, &self.conversion_cache, self.memory, key.address, key.layout);
