@@ -434,7 +434,8 @@ pub const Device = struct {
     }
 };
 
-pub const max_draw_batch = 64;
+pub const max_draw_batch = 128;
+pub const max_batch_samplers = 2048;
 pub const DrawJob = struct {
     vertex: []const u32,
     fragment: []const u32,

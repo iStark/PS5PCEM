@@ -8,7 +8,7 @@ const std = @import("std");
 
 pub const Pool = struct {
     pub const default_limit = 256 * 1024 * 1024;
-    // A 64-draw group can retain 96 inputs per draw. Idle size classes make
+    // A group can retain up to 96 inputs per draw. Idle size classes make
     // warm acquisition constant-time without expanding the byte budget.
     pub const slot_count = 8192;
     const Entry = struct { bytes: []u8 = &.{}, busy: bool = false, stamp: u64 = 0, previous: ?usize = null, next: ?usize = null };

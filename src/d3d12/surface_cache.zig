@@ -1,11 +1,29 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Artur Strazewicz
 
-//! Memoized layout conversions, not guest-memory residency. Every lookup uses
-//! a fresh guest snapshot and exact byte comparison. Cached bytes never escape
-//! as writable views, so attachment writes cannot corrupt a retained pair.
+//! Memoized layout conversions. Repeated draws validate the published result
+//! against fresh bytes or an unchanged, alias-free page generation. Cached
+//! bytes never escape as writable views.
 const std = @import("std");
 const gpu = @import("gpu");
+const staging = @import("staging.zig");
+
+fn equal(a: []const u8, b: []const u8) bool {
+    if (a.len != b.len) return false;
+    if (a.len < gpu.parallel_copy.Pool.minimum_bytes) return std.mem.eql(u8, a, b);
+    const Work = struct {
+        left: []const u8,
+        right: []const u8,
+        results: [gpu.parallel_copy.Pool.maximum_participants]bool = @splat(true),
+        fn run(raw: *anyopaque, first: usize, end: usize, participant: usize) void {
+            const work: *@This() = @ptrCast(@alignCast(raw));
+            work.results[participant] = std.mem.eql(u8, work.left[first..end], work.right[first..end]);
+        }
+    };
+    var work = Work{ .left = a, .right = b };
+    gpu.parallel_copy.guest_copy_pool.forRanges(a.len, &work, Work.run);
+    return std.mem.allEqual(bool, &work.results, true);
+}
 
 pub const Cache = struct {
     // A 4K attachment keeps both its tiled backing and linear pixels. Several
@@ -18,6 +36,19 @@ pub const Cache = struct {
         backing: []u8 = &.{},
         pixels: []u8 = &.{},
         stamp: u64 = 0,
+        // Different command arenas can encode the same idempotent overwrite.
+        // Keep a small number of exact draw inputs until any byte changes.
+        draws: [4][]u8 = @splat(&.{}),
+        next_draw: u2 = 0,
+        generation: u64 = 0,
+
+        fn clearDraws(self: *Entry, allocator: std.mem.Allocator) void {
+            self.generation = 0;
+            for (&self.draws) |*draw| {
+                allocator.free(draw.*);
+                draw.* = &.{};
+            }
+        }
     };
     allocator: std.mem.Allocator,
     limit: usize = default_limit,
@@ -30,6 +61,44 @@ pub const Cache = struct {
     tile_misses: u64 = 0,
     evictions: u64 = 0,
     bypasses: u64 = 0,
+    repeat_hits: u64 = 0,
+
+    pub fn rememberDraw(self: *Cache, address: u64, layout: gpu.SurfaceLayout, signature: []const u8) void {
+        const entry = self.find(address, layout) orelse return;
+        const copy = self.allocator.dupe(u8, signature) catch return;
+        self.allocator.free(entry.draws[entry.next_draw]);
+        entry.draws[entry.next_draw] = copy;
+        entry.next_draw +%= 1;
+    }
+
+    /// Only valid for a single color overwrite independent of destination
+    /// contents. Validate the entire published result, including padding.
+    pub fn repeatDraw(self: *Cache, pool: ?*staging.Pool, memory: anytype, address: u64, layout: gpu.SurfaceLayout, signature: []const u8) !?[]const u8 {
+        const entry = self.find(address, layout) orelse return null;
+        for (entry.draws) |draw| {
+            if (draw.len == 0 or !std.mem.eql(u8, draw, signature)) continue;
+            // Only ordinary writable destinations outside command snapshots
+            // and labels may omit an unchanged store. Arm before comparing,
+            // then check that no writer raced the snapshot. Zero is unknown.
+            const before = if (memory.track_unchanged) |arm| arm(memory.context, address, entry.backing.len) else 0;
+            if (before != 0 and before == entry.generation) {
+                self.touch(entry);
+                self.repeat_hits += 1;
+                return entry.pixels;
+            }
+            var fresh = try staging.Lease.alloc(self.allocator, pool, entry.backing.len);
+            defer fresh.deinit();
+            if (!memory.read(memory.context, address, fresh.bytes)) return error.GuestReadFailed;
+            if (!equal(fresh.bytes, entry.backing)) return null;
+            const after = if (memory.gpu_generation) |query| query(memory.context, address, entry.backing.len) else 0;
+            entry.generation = if (before == after) after else 0;
+            if (entry.generation == 0 and !memory.write(memory.context, address, fresh.bytes)) return error.GuestWriteFailed;
+            self.touch(entry);
+            self.repeat_hits += 1;
+            return entry.pixels;
+        }
+        return null;
+    }
 
     pub fn deinit(self: *Cache) void {
         for (&self.entries) |*entry| self.destroy(entry);
@@ -38,8 +107,8 @@ pub const Cache = struct {
 
     pub fn detile(self: *Cache, address: u64, layout: gpu.SurfaceLayout, backing: []const u8, pixels: []u8) !void {
         if (self.find(address, layout)) |entry| {
-            if (pixels.len == entry.pixels.len and std.mem.eql(u8, entry.backing, backing)) {
-                @memcpy(pixels, entry.pixels);
+            if (pixels.len == entry.pixels.len and equal(entry.backing, backing)) {
+                gpu.parallel_copy.guest_copy_pool.copy(pixels, entry.pixels);
                 self.touch(entry);
                 self.detile_hits += 1;
                 return;
@@ -54,7 +123,7 @@ pub const Cache = struct {
         if (self.find(address, layout)) |entry| {
             // Both comparisons are necessary: fresh padding or logical guest
             // writes must be preserved/overwritten exactly as the uncached path.
-            if (std.mem.eql(u8, entry.pixels, pixels) and std.mem.eql(u8, entry.backing, backing)) {
+            if (equal(entry.pixels, pixels) and equal(entry.backing, backing)) {
                 self.touch(entry);
                 self.tile_hits += 1;
                 return;
@@ -79,6 +148,7 @@ pub const Cache = struct {
     }
 
     fn destroy(self: *Cache, entry: *Entry) void {
+        entry.clearDraws(self.allocator);
         self.bytes -= entry.backing.len + entry.pixels.len;
         self.allocator.free(entry.backing);
         self.allocator.free(entry.pixels);
@@ -95,8 +165,9 @@ pub const Cache = struct {
             return;
         }
         if (self.find(address, layout)) |entry| {
-            @memcpy(entry.backing, backing);
-            @memcpy(entry.pixels, pixels);
+            entry.clearDraws(self.allocator);
+            gpu.parallel_copy.guest_copy_pool.copy(entry.backing, backing);
+            gpu.parallel_copy.guest_copy_pool.copy(entry.pixels, pixels);
             self.touch(entry);
             return;
         }
@@ -131,6 +202,60 @@ pub const Cache = struct {
         }
     }
 };
+
+test "a repeated draw requires both exact inputs and the complete published backing" {
+    const Memory = struct {
+        bytes: [256]u8 = @splat(0),
+        writes: usize = 0,
+        reads: usize = 0,
+        stamp: u64 = 1,
+        fn generation(raw: ?*anyopaque, _: u64, _: usize) u64 {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            return self.stamp;
+        }
+        fn read(raw: ?*anyopaque, _: u64, out: []u8) bool {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.reads += 1;
+            @memcpy(out, self.bytes[0..out.len]);
+            return true;
+        }
+        fn write(raw: ?*anyopaque, _: u64, in: []const u8) bool {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.writes += 1;
+            return std.mem.eql(u8, in, self.bytes[0..in.len]);
+        }
+    };
+    var mem = Memory{};
+    var memory = @import("backend.zig").Memory{
+        .context = &mem,
+        .read = Memory.read,
+        .write = Memory.write,
+        .gpu_generation = Memory.generation,
+    };
+    var cache = Cache{ .allocator = std.testing.allocator };
+    defer cache.deinit();
+    const layout = try gpu.SurfaceLayout.init(.{ .tile_mode = .linear, .width = 2, .height = 2, .row_pitch_elements = 4 }, 4);
+    var pixels: [16]u8 = @splat(0x24);
+    const backing = mem.bytes[0..@intCast(layout.required_source_bytes)];
+    try cache.tile(0x10000, layout, &pixels, backing);
+    var signature = [_]u8{ 4, 5, 6 };
+    cache.rememberDraw(0x10000, layout, &signature);
+    signature[2] ^= 1;
+    try std.testing.expect(try cache.repeatDraw(null, memory, 0x10000, layout, &signature) == null);
+    signature[2] ^= 1;
+    try std.testing.expectEqualSlices(u8, &pixels, (try cache.repeatDraw(null, memory, 0x10000, layout, &signature)).?);
+    memory.track_unchanged = Memory.generation;
+    for (0..2) |_| try std.testing.expectEqualSlices(u8, &pixels, (try cache.repeatDraw(null, memory, 0x10000, layout, &signature)).?);
+    try std.testing.expectEqual(@as(usize, 2), mem.reads);
+    mem.bytes[9] ^= 1; // padding
+    mem.stamp += 1;
+    try std.testing.expect(try cache.repeatDraw(null, memory, 0x10000, layout, &signature) == null);
+    mem.bytes[9] ^= 1;
+    pixels[0] ^= 1;
+    try cache.tile(0x10000, layout, &pixels, backing);
+    try std.testing.expect(try cache.repeatDraw(null, memory, 0x10000, layout, &signature) == null);
+    try std.testing.expectEqual(@as(usize, 1), mem.writes);
+}
 
 test "conversion cache validates current contents and owns independent snapshots" {
     var cache = Cache{ .allocator = std.testing.allocator };

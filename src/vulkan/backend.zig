@@ -6217,35 +6217,7 @@ fn shaderResourcesAreReadOnly(analysis: *const gpu.ShaderAnalysis, instructions:
     return vertexFetchesAreReadOnly(instructions);
 }
 
-fn vertexBufferFetchExtent(
-    descriptor: gpu.BufferDescriptor,
-    inst: gpu.ShaderInstruction,
-    scalar_offset: ?u32,
-    index_limit: ?u32,
-) u64 {
-    // Restrict this optimization to plain read-only formatted fetches. In
-    // particular, neither AGC attribute provenance nor IDXEN by itself proves
-    // that a shader indexes by the mesh's vertex number.
-    const formatted = switch (inst.opcode) {
-        .buffer_load_format_x, .buffer_load_format_xy, .buffer_load_format_xyz, .buffer_load_format_xyzw => true,
-        else => false,
-    };
-    if (!formatted or !inst.index_enable or inst.offset_enable or inst.memory_offset < 0 or
-        descriptor.stride == 0 or descriptor.swizzle_enabled or descriptor.add_thread_id) return descriptor.size_bytes;
-    const limit = index_limit orelse return descriptor.size_bytes;
-    if (limit == 0) return descriptor.size_bytes;
-    const offset = scalar_offset orelse return descriptor.size_bytes;
-    const element = gpu.elementLayoutForUnifiedFormat(descriptor.unified_format) orelse return descriptor.size_bytes;
-    const last = @as(u64, limit - 1) * descriptor.stride + offset + @as(u32, @intCast(inst.memory_offset));
-    // Preserve 32-bit address wrap and the original out-of-range behavior.
-    // Only shorten when every possible fetch is wholly inside the descriptor.
-    const end = last + element.bytes;
-    if (end > std.math.maxInt(u32) or end > descriptor.size_bytes) return descriptor.size_bytes;
-    // Full final records keep interleaved attributes on the same range; SSBO
-    // accesses use dwords even when the source element is byte-packed.
-    const aligned = std.mem.alignForward(u64, @max(end, @as(u64, limit) * descriptor.stride), 4);
-    return @min(descriptor.size_bytes, aligned);
-}
+const vertexBufferFetchExtent = gpu.index_bounds.vertexBufferFetchExtent;
 
 fn vertexStagingPrefix(descriptor_bytes: u64, required_bytes: u64) u64 {
     // A different exact prefix for every mesh destroys reuse of a static

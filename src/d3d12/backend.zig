@@ -30,6 +30,7 @@ pub const Memory = struct {
     write: *const fn (?*anyopaque, u64, []const u8) bool,
     track_gpu_read: ?*const fn (?*anyopaque, u64, usize) u64 = null,
     gpu_generation: ?*const fn (?*anyopaque, u64, usize) u64 = null,
+    track_unchanged: ?*const fn (?*anyopaque, u64, usize) u64 = null,
 };
 pub const DisplayBuffer = struct {
     address: u64,
@@ -40,6 +41,92 @@ pub const DisplayBuffer = struct {
     pixel_format: u64,
 };
 const TargetKey = struct { address: u64, layout: gpu.SurfaceLayout, channel_swap: surfaces.ChannelSwap = .none, native_format: u32 = 0, cmask: ?surfaces.Cmask = null };
+
+/// A read-only graphics program overwriting color without blending is
+/// idempotent on its own output. Compare the actual SPIR-V, dynamic state
+/// and resources. A changed input, unknown image or oversized key falls
+/// back to the normal draw. Do not compare padding or host pointers.
+const DrawSignature = struct {
+    // Translated video conversion passes can exceed 80 KiB of SPIR-V.
+    bytes: [128 * 1024]u8 = undefined,
+    len: usize = 0,
+
+    fn append(self: *DrawSignature, bytes: []const u8) bool {
+        if (bytes.len > self.bytes.len - self.len) return false;
+        @memcpy(self.bytes[self.len..][0..bytes.len], bytes);
+        self.len += bytes.len;
+        return true;
+    }
+
+    fn block(self: *DrawSignature, bytes: []const u8) bool {
+        return self.append(std.mem.asBytes(&bytes.len)) and self.append(bytes);
+    }
+
+    fn encode(self: *DrawSignature, key: TargetKey, job: native.DrawJob) ?[]const u8 {
+        const d = &job.draw;
+        if (key.layout.staging_bytes < 4 * 1024 * 1024 or key.cmask != null or
+            d.color_attachment != 1 or d.extra_color_count != 0 or d.depth_format != 0 or
+            d.stencil.enabled != 0 or d.blend.enabled != 0 or d.check_dispatcher != 0 or
+            (key.channel_swap != .none and key.native_format != 24)) return null;
+        self.len = 0;
+        if (!self.append(&.{@intFromEnum(key.channel_swap)})) return null;
+        inline for (std.meta.fields(native.Draw)) |field| {
+            if (comptime std.mem.eql(u8, field.name, "extra_colors") or std.mem.eql(u8, field.name, "stencil_pixels")) continue;
+            if (!self.append(std.mem.asBytes(&@field(d.*, field.name)))) return null;
+        }
+        if (!self.block(std.mem.sliceAsBytes(job.vertex)) or !self.block(std.mem.sliceAsBytes(job.fragment)) or
+            !self.block(job.indices) or !self.append(std.mem.asBytes(&job.buffers.len))) return null;
+        for (job.buffers) |buffer| if (!self.block(buffer.bytes[0..buffer.size])) return null;
+        for (job.images) |image| {
+            if (image.content_id == 0) return null;
+            inline for (std.meta.fields(native.SampledImage)) |field| {
+                if (comptime std.mem.eql(u8, field.name, "pixels")) continue;
+                if (!self.append(std.mem.asBytes(&@field(image, field.name)))) return null;
+            }
+        }
+        return self.bytes[0..self.len];
+    }
+};
+test "overwrite signature includes buffer bytes, image identity, dynamic scalars and shader code" {
+    const key = TargetKey{
+        .address = 0x10000,
+        .layout = try gpu.SurfaceLayout.init(.{ .tile_mode = .render_target, .width = 1920, .height = 1080 }, 4),
+        .native_format = 28,
+    };
+    var data = [_]u8{ 4, 3, 2, 1 };
+    var images = [_]native.SampledImage{.{ .pixels = &data, .size = 4, .width = 1, .height = 1, .content_id = 1 }};
+    var job = native.DrawJob{
+        .draw = try native.Draw.fullTarget(1920, 1080),
+        .vertex = &.{ 1, 2 },
+        .fragment = &.{ 3, 4 },
+        .buffers = &.{native.Buffer.fromSlice(&data)},
+        .images = &images,
+    };
+    var a = DrawSignature{};
+    var b = DrawSignature{};
+    const reference = a.encode(key, job).?;
+    try std.testing.expectEqualSlices(u8, reference, b.encode(key, job).?);
+    data[3] ^= 1;
+    try std.testing.expect(!std.mem.eql(u8, reference, b.encode(key, job).?));
+    data[3] ^= 1;
+    job.draw.scalar_values[128] = 42;
+    try std.testing.expect(!std.mem.eql(u8, reference, b.encode(key, job).?));
+    job.draw.scalar_values[128] = 0;
+    job.fragment = &.{ 3, 5 };
+    try std.testing.expect(!std.mem.eql(u8, reference, b.encode(key, job).?));
+    job.fragment = &.{ 3, 4 };
+    images[0].content_id = 2;
+    try std.testing.expect(!std.mem.eql(u8, reference, b.encode(key, job).?));
+    images[0].content_id = 0;
+    try std.testing.expect(b.encode(key, job) == null);
+    images[0].content_id = 1;
+    job.draw.blend.enabled = 1;
+    try std.testing.expect(b.encode(key, job) == null);
+    job.draw.blend.enabled = 0;
+    job.draw.depth_format = 40;
+    try std.testing.expect(b.encode(key, job) == null);
+}
+
 const PreparedDraw = struct {
     draw: native.Draw,
     indices: []u8,
@@ -66,10 +153,15 @@ const PendingDraws = struct {
     htile: ?surfaces.Htile = null,
     draws: [native.max_draw_batch]PreparedDraw = undefined,
     count: usize = 0,
+    samplers: usize = 0,
     bytes: usize = 0,
     image_budget: resources.ImageBudget = .{},
     depth_write: bool = false,
     stencil_write: bool = false,
+    // Non-interrupting 32-bit end-of-shader labels may share the fence
+    // with consecutive draws on the same attachments.
+    labels: [native.max_draw_batch]gpu.state.ReleaseMem = undefined,
+    label_count: usize = 0,
     fn deinit(self: *PendingDraws, allocator: std.mem.Allocator) void {
         for (self.draws[0..self.count]) |*draw| draw.deinit(allocator);
         if (self.color) |*color| color.deinit();
@@ -79,6 +171,14 @@ const PendingDraws = struct {
         if (self.htile) |*htile| htile.deinit();
     }
     fn overlaps(self: *const PendingDraws, address: u64, size: usize) bool {
+        if (size == 0) return false;
+        for (self.labels[0..self.label_count]) |label| {
+            if (address < label.address +| 4 and label.address < address +| size) return true;
+        }
+        return self.attachmentOverlaps(address, size);
+    }
+
+    fn attachmentOverlaps(self: *const PendingDraws, address: u64, size: usize) bool {
         if (size == 0) return false;
         const end = address +| size;
         if (self.color) |color| {
@@ -356,7 +456,11 @@ pub const Renderer = struct {
     // One retains the immediate API contract for direct users. The runner can
     // opt into bounded grouping; no guest bytes are used as a validity stamp.
     draw_batch_limit: usize = 1,
+    bound_vertex_fetches: bool = false,
+    reuse_color_draws: bool = false,
     pending_draws: ?PendingDraws = null,
+    deferred_release_observer: ?*const fn (gpu.state.ReleaseMem) void = null,
+    last_release_queued: bool = false,
     batch_groups: u64 = 0,
     acquire_calls: u64 = 0,
     acquire_queued: u64 = 0,
@@ -457,7 +561,7 @@ pub const Renderer = struct {
         // label. Keep same-attachment draws in their original native order.
         // A later shader/index/indirect read that aliases an attachment flushes
         // through read()/textureGeneration(), including DCC and HTILE ranges.
-        // Dispatches, DMA, CPU-visible reads/writes and releases still drain.
+        // Dispatches, DMA, CPU-visible reads/writes and EOP still drain.
         const self = from(context);
         self.acquire_calls += 1;
         if (self.pending_draws != null) self.acquire_queued += 1;
@@ -466,7 +570,7 @@ pub const Renderer = struct {
     fn event(context: ?*anyopaque, value: gpu.state.EventWrite) bool {
         // Non-addressed GPU cache/order events do not publish CPU-visible
         // results. Ordered RT draws and dependency reads preserve that order;
-        // releases, addressed events and CPU observations still drain.
+        // EOP, addressed events and CPU observations still drain.
         if (value.address != null) return drain(context);
         return from(context).failure == null;
     }
@@ -523,10 +627,32 @@ pub const Renderer = struct {
         } else if (!self.memory.write(self.memory.context, value.destination_address, bytes)) return error.GuestWriteFailed;
     }
     fn release(context: ?*anyopaque, value: gpu.state.ReleaseMem) bool {
+        const self = from(context);
+        self.last_release_queued = false;
+        if (self.failure != null) return false;
+        if (self.deferred_release_observer != null and value.event_type == 48 and value.event_index == 6 and
+            value.interrupt == 0 and value.data_selection == 1 and value.destination <= 1 and value.address != 0)
+        {
+            if (self.pending_draws) |*pending| {
+                if (pending.label_count < pending.labels.len and !pending.attachmentOverlaps(value.address, 4)) {
+                    pending.labels[pending.label_count] = value;
+                    pending.label_count += 1;
+                    self.last_release_queued = true;
+                    return true;
+                }
+            }
+        }
         if (!drain(context)) return false;
+        return self.publishRelease(value);
+    }
+
+    fn releaseQueued(context: ?*anyopaque) bool {
+        return from(context).last_release_queued;
+    }
+
+    fn publishRelease(self: *Renderer, value: gpu.state.ReleaseMem) bool {
         // Preserve the executor's existing immediate-value release semantics,
         // including releases that only carry an interrupt and no memory write.
-        const self = from(context);
         if ((value.destination == 0 or value.destination == 1) and value.address != 0) {
             var data: [8]u8 = undefined;
             std.mem.writeInt(u64, &data, value.data, .little);
@@ -572,13 +698,23 @@ pub const Renderer = struct {
         const write_start = self.profile.now();
         if (self.profile.enabled) self.profile.native_ns +|= write_start -| native_start;
         if (pending.color) |*color| {
-            try color.write(self.memory);
-            if (pending.color_key) |key| try self.cacheCompletedFrame(key, key.native_format, color.pixels, self.presented_frames + 1);
+            try color.writeFinal(self.memory, pending.color_key != null and pending.color_key.?.native_format == 24);
+            if (pending.color_key) |key| {
+                try self.cacheCompletedFrame(key, key.native_format, color.pixels, self.presented_frames + 1);
+                if (self.reuse_color_draws and pending.count == 1 and color.dcc == null and pending.depth == null and pending.stencil == null) {
+                    var signature = DrawSignature{};
+                    if (signature.encode(key, jobs[0])) |bytes| self.conversion_cache.rememberDraw(key.address, key.layout, bytes);
+                }
+            }
         }
         for (&pending.extra_colors) |*color| if (color.*) |*value| try value.write(self.memory);
         if (pending.depth_write or pending.htile != null) if (pending.depth) |*depth| try depth.write(self.memory);
         if (pending.stencil_write or pending.htile != null) if (pending.stencil) |*stencil| try stencil.write(self.memory);
         if (pending.htile) |*htile| try htile.publish(self.memory);
+        for (pending.labels[0..pending.label_count]) |label| {
+            if (!self.publishRelease(label)) return error.GuestWriteFailed;
+            self.deferred_release_observer.?(label);
+        }
         if (self.profile.enabled) self.profile.write_ns +|= self.profile.now() -| write_start;
         self.batch_groups += 1;
         self.batch_draws += pending.count;
@@ -668,6 +804,7 @@ pub const Renderer = struct {
         .drain_releases = drain,
         .acquire = acquire,
         .release = release,
+        .release_queued = releaseQueued,
         .event = event,
         .dma_data = dmaCallback,
         .dispatch = dispatchCallback,
@@ -1144,9 +1281,10 @@ pub const Renderer = struct {
         defer if (!queued) draw_resources.deinit();
         const resources_start = self.profile.now();
         const resource_flush_before = self.profile.flush_ns;
-        var vs_resources = try draw_resources.capture(&vs_bindings, vs);
+        const bounds = if (self.bound_vertex_fetches) resources.fetchBounds(&draw_state) else null;
+        var vs_resources = try draw_resources.capture(&vs_bindings, vs, bounds);
         defer vs_resources.deinit(self.allocator);
-        var ps_resources = try draw_resources.capture(&ps_bindings, ps);
+        var ps_resources = try draw_resources.capture(&ps_bindings, ps, null);
         defer ps_resources.deinit(self.allocator);
         if (self.profile.enabled) self.profile.resources_ns +|= (self.profile.now() -| resources_start) -| (self.profile.flush_ns -| resource_flush_before);
         var vs_scalar: [65]rdna2.spirv.ScalarRegister = undefined;
@@ -1237,6 +1375,7 @@ pub const Renderer = struct {
             };
             if (!extra_match or !std.meta.eql(pending.color_key, color_key) or !std.meta.eql(if (pending.color) |color| color.dcc else null, color_dcc) or !std.meta.eql(pending.depth_key, depth_key) or !std.meta.eql(pending.stencil_key, stencil_key) or !std.meta.eql(pending.depth_descriptor, render.depth_target) or
                 pending.count >= @min(native.max_draw_batch, @max(1, self.draw_batch_limit)) or
+                pending.samplers + draw_resources.images.items.len > native.max_batch_samplers or
                 pending.bytes + additional > draw_batch_bytes) try self.flushDraws();
         }
         if (self.pending_draws == null) {
@@ -1245,6 +1384,25 @@ pub const Renderer = struct {
                 self.profile.targets_ns +|= self.profile.now() -| targets_start;
             };
             var color: ?surfaces.Staged = null;
+            if (self.reuse_color_draws and color_dcc == null and depth_key == null and stencil_key == null) {
+                if (color_key) |key| {
+                    var signature = DrawSignature{};
+                    if (signature.encode(key, .{
+                        .draw = draw_state,
+                        .vertex = vertex.view().words,
+                        .fragment = fragment.view().words,
+                        .indices = indices,
+                        .buffers = draw_resources.buffers.items,
+                        .images = draw_resources.images.items,
+                    })) |bytes| {
+                        if (try self.conversion_cache.repeatDraw(&self.staging_pool, self.memory, key.address, key.layout, bytes)) |pixels| {
+                            try self.cacheCompletedFrame(key, key.native_format, pixels, self.presented_frames + 1);
+                            self.batch_draws += 1;
+                            return;
+                        }
+                    }
+                }
+            }
             if (color_key) |key| color = try surfaces.Staged.readColor(self.allocator, &self.staging_pool, &self.conversion_cache, self.memory, key.address, key.layout, color_dcc, key.channel_swap, key.cmask);
             errdefer if (color) |*value| value.deinit();
             var extra_colors: [7]?surfaces.Staged = @splat(null);
@@ -1269,6 +1427,7 @@ pub const Renderer = struct {
         const pending = &self.pending_draws.?;
         pending.bytes += pending.image_budget.additional(owned_bytes, draw_resources.images.items);
         pending.image_budget.append(draw_resources.images.items);
+        pending.samplers += draw_resources.images.items.len;
         pending.draws[pending.count] = .{ .draw = draw_state, .indices = indices, .resources = draw_resources, .vertex = vertex, .fragment = fragment };
         pending.count += 1;
         pending.depth_write = pending.depth_write or draw_state.depth_write != 0 or draw_state.clear_flags & 1 != 0;
@@ -1371,16 +1530,20 @@ pub const Renderer = struct {
         self.frame_target_count += 1;
     }
 
-    /// Count 32-bit words with any RGB byte set. VideoOut buffers are commonly
-    /// cleared to opaque black, so alpha alone must not count as visible content.
-    fn nonblackRgbWords(pixels: []const u8) usize {
+    /// Stop once 0.1% of the words have visible RGB. Alpha alone is black.
+    fn hasVisibleRgb(pixels: []const u8) bool {
+        const needed = (pixels.len / 4 + 999) / 1000;
         var count: usize = 0;
         var offset: usize = 0;
-        while (offset + 4 <= pixels.len) : (offset += 4) {
-            const word = std.mem.readInt(u32, pixels[offset..][0..4], .little);
-            if (word & 0x00ff_ffff != 0) count += 1;
+        while (offset + 4 <= pixels.len) {
+            const end = @min(offset + 16384, pixels.len);
+            while (offset + 4 <= end) : (offset += 4) {
+                const word = std.mem.readInt(u32, pixels[offset..][0..4], .little);
+                if (word & 0x00ff_ffff != 0) count += 1;
+            }
+            if (count >= needed) return true;
         }
-        return count;
+        return false;
     }
 
     /// Cheap single-pass measure of color variation (integer variance of
@@ -1389,21 +1552,33 @@ pub const Renderer = struct {
     /// Used so a placeholder clear cannot displace a cached scene frame from
     /// the scanout fallback.
     fn sceneScore(pixels: []const u8) u32 {
+        const count = pixels.len / 4;
+        if (count == 0) return 0;
+        const Work = struct {
+            data: []const u8,
+            sums: [gpu.parallel_copy.Pool.maximum_participants][2]u64 = @splat(.{ 0, 0 }),
+
+            fn run(raw: *anyopaque, first: usize, end: usize, participant: usize) void {
+                const work: *@This() = @ptrCast(@alignCast(raw));
+                var total: u64 = 0;
+                var squares: u64 = 0;
+                for (first..end) |i| {
+                    const p = work.data[i * 4 ..][0..3];
+                    const lum: u64 = (@as(u32, p[0]) * 77 + @as(u32, p[1]) * 150 + @as(u32, p[2]) * 29) >> 8;
+                    total += lum;
+                    squares += lum * lum;
+                }
+                work.sums[participant] = .{ total, squares };
+            }
+        };
+        var work = Work{ .data = pixels };
+        gpu.parallel_copy.guest_copy_pool.forRanges(count, &work, Work.run);
         var sum: u64 = 0;
         var sum2: u64 = 0;
-        var count: u64 = 0;
-        var offset: usize = 0;
-        while (offset + 4 <= pixels.len) : (offset += 4) {
-            const r = pixels[offset];
-            const g = pixels[offset + 1];
-            const b = pixels[offset + 2];
-            // Approximate luminance in 0..255.
-            const lum: u64 = (@as(u64, r) * 77 + @as(u64, g) * 150 + @as(u64, b) * 29) >> 8;
-            sum += lum;
-            sum2 += lum * lum;
-            count += 1;
+        for (work.sums) |part| {
+            sum += part[0];
+            sum2 += part[1];
         }
-        if (count == 0) return 0;
         // Integer variance proportional to E[x^2] - E[x]^2.
         const mean_sq = sum2 / count;
         const mean = sum / count;
@@ -1430,9 +1605,7 @@ pub const Renderer = struct {
     fn cacheCompletedFrame(self: *Renderer, key: TargetKey, format: u32, pixels: []const u8, sequence: u64) !void {
         if (key.layout.width < 1920 or key.layout.height < 1080) return;
         if (format != 28 and format != 29 and format != 10) return;
-        const words = pixels.len / 4;
-        const nonblack = if (words == 0) 0 else nonblackRgbWords(pixels);
-        if (words == 0 or nonblack * 1000 < words) return;
+        if (!hasVisibleRgb(pixels)) return;
         const score = sceneScore(pixels);
         const cached = &self.fallback_frame;
         // A stale entry yields to anything newer. Otherwise an older frame
@@ -1448,7 +1621,7 @@ pub const Renderer = struct {
             if (self.fallback_frame.pixels.len != 0) self.allocator.free(self.fallback_frame.pixels);
             self.fallback_frame.pixels = try self.allocator.alloc(u8, needed);
         }
-        @memcpy(self.fallback_frame.pixels, pixels);
+        gpu.parallel_copy.guest_copy_pool.copy(self.fallback_frame.pixels, pixels);
         self.fallback_frame.address = key.address;
         self.fallback_frame.width = key.layout.width;
         self.fallback_frame.height = key.layout.height;
@@ -1481,15 +1654,13 @@ pub const Renderer = struct {
         // completed render target holds the visible frame. Present the
         // best-scored recent non-black target in that case, matching the
         // Vulkan backend's fallback.
-        const nonblack = nonblackRgbWords(pixels);
-        const words = pixels.len / 4;
         var present_width = display.width;
         var present_height = display.height;
         var present_bytes = pixels.len;
         var used_fallback = false;
         const fallback = &self.fallback_frame;
-        if (nonblack * 1000 < words and fallback.pixels.len != 0 and fallback.width >= 1280 and fallback.height >= 720 and
-            fallback.sequence + 2 >= self.presented_frames + 1)
+        if (fallback.pixels.len != 0 and fallback.width >= 1280 and fallback.height >= 720 and
+            fallback.sequence + 2 >= self.presented_frames + 1 and !hasVisibleRgb(pixels))
         {
             present_bytes = @as(usize, fallback.width) * fallback.height * 4;
             if (present_bytes <= pixels.len and present_bytes <= fallback.pixels.len) {
@@ -1530,8 +1701,8 @@ pub const Renderer = struct {
             std.debug.print("[d3d12 textures] flip={d} page={d} content={d} miss={d} evict={d} kib={d}\n", .{
                 self.presented_frames, self.textures.page_hits, self.textures.content_hits, self.textures.misses, self.textures.evictions, self.textures.bytes / 1024,
             });
-            std.debug.print("[d3d12 batches] flip={d} limit={d} draws={d} groups={d} hazards={d} acquires={d} queued={d}\n", .{
-                self.presented_frames, self.draw_batch_limit, self.batch_draws, self.batch_groups, self.batch_hazards, self.acquire_calls, self.acquire_queued,
+            std.debug.print("[d3d12 batches] flip={d} limit={d} draws={d} groups={d} hazards={d} acquires={d} queued={d} repeats={d}\n", .{
+                self.presented_frames, self.draw_batch_limit, self.batch_draws, self.batch_groups, self.batch_hazards, self.acquire_calls, self.acquire_queued, self.conversion_cache.repeat_hits,
             });
             std.debug.print("[d3d12 guest shaders] flip={d} analysis={d}/{d} invalidations={d} translation={d}/{d} kib={d}\n", .{
                 self.presented_frames,  self.shader_analyses.hits, self.shader_analyses.misses,    self.shader_analyses.invalidations,

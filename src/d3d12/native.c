@@ -1826,7 +1826,7 @@ static int valid_sampled_image(const Ps5D3D12Image *image) {
     return plane == image->size;
 }
 
-enum { DRAW_BATCH_CAPACITY = 64 };
+enum { DRAW_BATCH_CAPACITY = 128 };
 typedef struct DrawLease {
     GraphicsResources resources;
     UINT buffer_count, image_count;
@@ -1879,7 +1879,7 @@ static HRESULT batch_heaps(Ps5D3D12 *c, DrawBatch *batch, GraphicsResources *r, 
         }
         return S_OK;
     }
-    if (batch->views + views > DRAW_BATCH_CAPACITY * 96 || batch->samplers + samplers > DRAW_BATCH_CAPACITY * 32)
+    if (batch->views + views > DRAW_BATCH_CAPACITY * 96 || batch->samplers + samplers > D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE)
         return failure(c, E_INVALIDARG, "batch descriptor capacity");
     D3D12_DESCRIPTOR_HEAP_DESC desc = {0};
     desc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
@@ -1893,7 +1893,7 @@ static HRESULT batch_heaps(Ps5D3D12 *c, DrawBatch *batch, GraphicsResources *r, 
     }
     if (samplers) {
         if (!c->draw_samplers) {
-            desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER; desc.NumDescriptors = DRAW_BATCH_CAPACITY * 32;
+            desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER; desc.NumDescriptors = D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE;
             TRY(ID3D12Device_CreateDescriptorHeap(c->device, &desc, &IID_ID3D12DescriptorHeap, (void **)&c->draw_samplers));
         }
         r->samplers = c->draw_samplers; ID3D12DescriptorHeap_AddRef(r->samplers);

@@ -147,6 +147,23 @@ pub fn convertScanout(pixels: []u8, pixel_format: u64) !void {
     const swap = try scanoutSwapsRedBlue(pixel_format);
     if (pixels.len % 4 != 0) return error.InvalidPixelSize;
     const packed_sdr = pixel_format >> 56 == 0x81;
+    if (!packed_sdr and !swap) return;
+    if (pixels.len >= gpu.parallel_copy.Pool.minimum_bytes) {
+        const Work = struct {
+            data: []u8,
+            packed_sdr: bool,
+            swap: bool,
+            fn run(raw: *anyopaque, first: usize, end: usize, _: usize) void {
+                const work: *@This() = @ptrCast(@alignCast(raw));
+                convertPixels(work.data[first * 4 .. end * 4], work.packed_sdr, work.swap);
+            }
+        };
+        var work = Work{ .data = pixels, .packed_sdr = packed_sdr, .swap = swap };
+        gpu.parallel_copy.guest_copy_pool.forRanges(pixels.len / 4, &work, Work.run);
+    } else convertPixels(pixels, packed_sdr, swap);
+}
+
+fn convertPixels(pixels: []u8, packed_sdr: bool, swap: bool) void {
     var offset: usize = 0;
     while (offset < pixels.len) : (offset += 4) {
         if (packed_sdr) {
@@ -751,6 +768,12 @@ pub const Staged = struct {
     }
 
     pub fn write(self: *Staged, memory: anytype) !void {
+        return self.writeFinal(memory, false);
+    }
+
+    /// A discarded render target needs no second full-frame channel swap.
+    /// All later consumers of such a target read its published guest order.
+    pub fn writeFinal(self: *Staged, memory: anytype, discard_pixels: bool) !void {
         // Re-read padding immediately before writeback. Only the logical view
         // is replaced; tail tiles and row padding retain their guest contents.
         if (!memory.read(memory.context, self.address, self.backing)) return error.GuestReadFailed;
@@ -761,7 +784,7 @@ pub const Staged = struct {
         defer if (cmask_keys) |keys| self.allocator.?.free(keys);
         if (self.cmask) |metadata| try metadata.expand(cmask_keys.?, self.layout, self.backing);
         self.channel_swap.apply(self.pixels);
-        defer self.channel_swap.apply(self.pixels);
+        defer if (!discard_pixels) self.channel_swap.apply(self.pixels);
         if (self.cache) |c| try c.tile(self.address, self.layout, self.pixels, self.backing) else try self.layout.tile(self.pixels, self.backing);
         if (!memory.write(memory.context, self.address, self.backing)) return error.GuestWriteFailed;
         if (self.dcc) |metadata| try publishDcc(self.allocator.?, metadata, memory, self.backing.len);
@@ -790,6 +813,21 @@ pub const ChannelSwap = enum {
     fn apply(self: ChannelSwap, pixels: []u8) void {
         if (self == .none) return;
         std.debug.assert(pixels.len % 4 == 0);
+        if (pixels.len >= gpu.parallel_copy.Pool.minimum_bytes) {
+            const Work = struct {
+                data: []u8,
+                mode: ChannelSwap,
+                fn run(raw: *anyopaque, first: usize, end: usize, _: usize) void {
+                    const work: *@This() = @ptrCast(@alignCast(raw));
+                    work.mode.applyRange(work.data[first * 4 .. end * 4]);
+                }
+            };
+            var work = Work{ .data = pixels, .mode = self };
+            gpu.parallel_copy.guest_copy_pool.forRanges(pixels.len / 4, &work, Work.run);
+        } else self.applyRange(pixels);
+    }
+
+    fn applyRange(self: ChannelSwap, pixels: []u8) void {
         var offset: usize = 0;
         while (offset < pixels.len) : (offset += 4) {
             const texel = pixels[offset..][0..4];

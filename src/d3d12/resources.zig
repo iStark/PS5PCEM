@@ -140,11 +140,11 @@ pub const DrawResources = struct {
         return slot;
     }
 
-    pub fn capture(self: *DrawResources, bindings: *const gpu.ShaderBindings, analysis: *const gpu.ShaderAnalysis) !Stage {
+    pub fn capture(self: *DrawResources, bindings: *const gpu.ShaderBindings, analysis: *const gpu.ShaderAnalysis, bounds: ?FetchBounds) !Stage {
         var stage = Stage{};
         errdefer stage.deinit(self.allocator);
         const unknown: gpu.scalar_provenance.ScalarRegisters = @splat(.{});
-        for (analysis.program.instructions.items) |inst| {
+        for (analysis.program.instructions.items, 0..) |inst, index| {
             var resolver = gpu.scalar_resources.Resolver{
                 .bindings = bindings,
                 .reader = self.reader,
@@ -169,14 +169,14 @@ pub const DrawResources = struct {
                         const slot = try self.snapshot(address, size, true);
                         try stage.pointers.append(self.allocator, .{ .resource_sgpr = @intCast(reg), .instruction_pc = inst.pc, .descriptor_index = slot });
                     },
-                    .s_buffer_load_dword, .s_buffer_load_dwordx2, .s_buffer_load_dwordx4, .s_buffer_load_dwordx8, .s_buffer_load_dwordx16 => try self.captureBuffer(&stage, &resolver, inst, true),
+                    .s_buffer_load_dword, .s_buffer_load_dwordx2, .s_buffer_load_dwordx4, .s_buffer_load_dwordx8, .s_buffer_load_dwordx16 => try self.captureBuffer(&stage, &resolver, inst, true, index, null),
                     else => return error.GraphicsScalarMemoryOperationNotImplemented,
                 },
                 .mubuf, .mtbuf => {
                     const name = @tagName(inst.opcode);
                     if (!std.mem.startsWith(u8, name, "buffer_load_") and !std.mem.startsWith(u8, name, "tbuffer_load_"))
                         return error.GraphicsStorageWritesNotImplemented;
-                    try self.captureBuffer(&stage, &resolver, inst, false);
+                    try self.captureBuffer(&stage, &resolver, inst, false, index, bounds);
                 },
                 .mimg => try self.captureImage(&stage, &resolver, inst),
                 .flat => return error.GraphicsFlatMemoryNotImplemented,
@@ -194,7 +194,7 @@ pub const DrawResources = struct {
         return stage;
     }
 
-    fn captureBuffer(self: *DrawResources, stage: *Stage, resolver: *gpu.scalar_resources.Resolver, inst: gpu.ShaderInstruction, scalar: bool) !void {
+    fn captureBuffer(self: *DrawResources, stage: *Stage, resolver: *gpu.scalar_resources.Resolver, inst: gpu.ShaderInstruction, scalar: bool, index: usize, bounds: ?FetchBounds) !void {
         const reg = gpu.scalar_provenance.scalarRegisterIndex(if (scalar) inst.src0 else inst.src1) orelse return error.InvalidBufferDescriptor;
         var words: [4]u32 = @splat(0);
         if (!try resolver.words(@intCast(reg), inst.pc, words[0..if (scalar) @as(usize, 3) else 4])) {
@@ -209,7 +209,16 @@ pub const DrawResources = struct {
         if (descriptor.out_of_bounds_select == 2 or descriptor.add_thread_id or
             (descriptor.address == 0 and descriptor.size_bytes != 0) or descriptor.size_bytes > 256 * 1024 * 1024)
             return error.UnsupportedGraphicsBufferDescriptor;
-        const slot = try self.snapshot(descriptor.address, @intCast(descriptor.size_bytes), false);
+        var size = descriptor.size_bytes;
+        // Keep the descriptor's guest extent for shader bounds checks. Only
+        // the immutable host snapshot can be shortened by a proven fetch.
+        if (bounds != null and size >= 64 * 1024 and inst.index_enable and inst.src0.kind == .vgpr) {
+            const origins = gpu.index_bounds.vectorOrigins(resolver.instructions, resolver.graph, index, inst.src0.reg, 0);
+            const limit = if (origins) |o| o.upperBound(&bounds.?) else null;
+            const offset = scalarOffset(resolver, inst.src2, inst.pc) catch null;
+            size = gpu.index_bounds.vertexBufferFetchExtent(descriptor, inst, offset, limit);
+        }
+        const slot = try self.snapshot(descriptor.address, @intCast(size), false);
         try stage.buffers.append(self.allocator, .{
             .resource_sgpr = @intCast(reg),
             .instruction_pc = inst.pc,
@@ -592,6 +601,38 @@ test "duplicate instruction snapshots compare all current bytes and keep changed
     try std.testing.expect(changed != try captured.snapshot(0x1000, memory.data.len, true));
     memory.fail = true;
     try std.testing.expectError(error.MemoryReadFailed, captured.snapshot(0x1000, memory.data.len, false));
+}
+
+const FetchBounds = [2]gpu.index_bounds.EntryBound;
+
+/// The merged prolog selects either VertexIndex (v5) or InstanceIndex
+/// (v8). For indexed draws the vertex count alone is not an index bound.
+pub fn fetchBounds(draw: *const native.Draw) ?FetchBounds {
+    if (draw.index_count != 0 or draw.vertex_count == 0 or draw.instance_count == 0) return null;
+    return .{
+        .{ .register = 5, .limit = std.math.add(u32, draw.first_vertex, draw.vertex_count) catch return null },
+        .{ .register = 8, .limit = std.math.add(u32, draw.first_instance, draw.instance_count) catch return null },
+    };
+}
+
+test "non-indexed vertex snapshots cover vertex and instance origins" {
+    var draw = try native.Draw.fullTarget(64, 32);
+    draw.vertex_count = 4;
+    draw.first_vertex = 12;
+    draw.first_instance = 20;
+    draw.instance_count = 2;
+    const bounds = fetchBounds(&draw).?;
+    const both = gpu.index_bounds.VectorEntryOrigins{ .registers = 0x120 };
+    try std.testing.expectEqual(@as(?u32, 22), both.upperBound(&bounds));
+    const only_vertex = gpu.index_bounds.VectorEntryOrigins{ .registers = 0x20 };
+    try std.testing.expectEqual(@as(?u32, 16), only_vertex.upperBound(&bounds));
+    const unknown = gpu.index_bounds.VectorEntryOrigins{ .registers = 0x121 };
+    try std.testing.expect(unknown.upperBound(&bounds) == null);
+    draw.index_count = 1;
+    try std.testing.expect(fetchBounds(&draw) == null);
+    draw.index_count = 0;
+    draw.first_vertex = std.math.maxInt(u32);
+    try std.testing.expect(fetchBounds(&draw) == null);
 }
 
 fn scalarOffset(resolver: *gpu.scalar_resources.Resolver, operand: gpu.ShaderOperand, pc: u32) !u32 {

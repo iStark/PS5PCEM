@@ -1292,8 +1292,12 @@ fn run(init: std.process.Init) !bool {
             .write = runtime.firmware.libs.agc_submit.writeGuestMemory,
             .track_gpu_read = if (enable_gpu_page_tracker) runtime.firmware.libs.agc_submit.trackSnapshotRead else null,
             .gpu_generation = if (enable_gpu_page_tracker) runtime.firmware.libs.agc_submit.snapshotGeneration else null,
+            .track_unchanged = if (enable_gpu_page_tracker) runtime.firmware.libs.agc_submit.trackClearDestination else null,
         }, init.minimal.environ.containsUnempty(allocator, "PS5_D3D12_VALIDATION") catch false);
         const directx = &directx_renderer.?;
+        directx.deferred_release_observer = runtime.firmware.libs.agc_submit.observeDeferredRelease;
+        directx.bound_vertex_fetches = bound_vertex_fetches;
+        directx.reuse_color_draws = speed_preset;
         directx.profile.enabled = init.minimal.environ.containsUnempty(allocator, "PS5_D3D12_PROFILE") catch false;
         if (init.minimal.environ.getAlloc(allocator, "PS5_D3D12_CAPTURE_PPM")) |path| {
             directx_capture.path = path;

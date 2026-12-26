@@ -765,6 +765,47 @@ fn guestCommandProbe(allocator: std.mem.Allocator, vertex_words: []const u32, pi
         if (renderer.pending_draws != null or !std.mem.eql(u8, memory.data[0x2000..], before[0x2000..])) return error.BatchBoundaryImageMismatch;
         if (boundary == 4 and std.mem.readInt(u32, memory.data[0x600..][0..4], .little) != 0x1234) return error.BatchReleaseLabelMissing;
     }
+    {
+        const Observer = struct {
+            var labels: [3]u64 = @splat(0);
+            var count: usize = 0;
+            fn publish(value: gpu.state.ReleaseMem) void {
+                labels[count] = value.data;
+                count += 1;
+            }
+        };
+        Observer.count = 0;
+        memory.data = initial;
+        renderer.deferred_release_observer = Observer.publish;
+        defer renderer.deferred_release_observer = null;
+        const groups = renderer.batch_groups;
+        var label = std.mem.zeroes(gpu.state.ReleaseMem);
+        label.event_type = 48;
+        label.event_index = 6;
+        label.destination = 1;
+        label.data_selection = 1;
+        label.address = 0x600;
+        for (1..4) |i| {
+            _ = try executor.execute(&.{ command(gpu.pm4.draw_index_auto, 2), 3, 2 });
+            label.data = i;
+            if (!batch_backend.vtable.release.?(batch_backend.context, label) or
+                !batch_backend.vtable.release_queued.?(batch_backend.context)) return error.LabelNotQueued;
+        }
+        var observed: [4]u8 = undefined;
+        if (!batch_backend.vtable.read(batch_backend.context, 0x604, &observed) or
+            Observer.count != 0 or !std.mem.eql(u8, &memory.data, &initial)) return error.LabelPublishedEarly;
+        if (!batch_backend.vtable.read(batch_backend.context, 0x600, &observed) or
+            std.mem.readInt(u32, &observed, .little) != 3 or renderer.batch_groups != groups + 1 or
+            !std.mem.eql(u64, &Observer.labels, &.{ 1, 2, 3 }) or
+            !std.mem.eql(u8, memory.data[0x2000..], before[0x2000..])) return error.LabelDependencyFailed;
+        _ = try executor.execute(&.{ command(gpu.pm4.draw_index_auto, 2), 3, 2 });
+        label.interrupt = 1;
+        label.data = 4;
+        if (!batch_backend.vtable.release.?(batch_backend.context, label) or
+            batch_backend.vtable.release_queued.?(batch_backend.context) or renderer.pending_draws != null or
+            std.mem.readInt(u32, memory.data[0x600..][0..4], .little) != 4) return error.InterruptLabelNotSynchronous;
+        std.debug.print("PASS same-address shader labels retire in order after rendering and before an overlapping read\n", .{});
+    }
     renderer.draw_batch_limit = 1;
     // Each draw has a different constant applied to both source and
     // destination. Dropping or reordering draws changes the final result.
@@ -1791,17 +1832,25 @@ fn guestBatchProbe(device: *d3d12.Device, vertex: []const u32, fragment: []const
     if (!std.mem.eql(u8, &color, &reference) or warm.entries <= 256 or after.entries > 2048 or
         after.bytes > 256 * 1024 * 1024 or after.misses != warm.misses or after.bypasses != warm.bypasses) return error.BatchCapacityThrashing;
     std.debug.print("PASS full batch occupancy: {d} resources / {d} KiB, zero warm allocations/bypasses, PSO eviction preserves recorded object lifetime\n", .{ after.entries, after.bytes / 1024 });
-    // Longer groups must preserve rendering and reuse immutable inputs.
+    // Both the original 64 x 32 and longer 128 x 16 groups fill the
+    // hardware sampler heap. Verify each against its own sequential draws.
     var long_jobs: [d3d12.max_draw_batch]d3d12.DrawJob = undefined;
-    var sequential: [65 * 37 * 4]u8 = @splat(0);
-    for (&long_jobs, 0..) |*job, i| {
-        job.* = jobs[i % jobs.len];
-        try device.drawDepthResourcesSpirv(job.vertex, job.fragment, job.draw, &.{}, job.buffers, job.images, &sequential, &.{});
+    for ([_]usize{ 64, long_jobs.len }) |count| {
+        var sequential: [65 * 37 * 4]u8 = @splat(0);
+        for (long_jobs[0..count], 0..) |*job, i| {
+            job.* = jobs[i % jobs.len];
+            job.images = job.images[0 .. d3d12.max_batch_samplers / count];
+            try device.drawDepthResourcesSpirv(job.vertex, job.fragment, job.draw, &.{}, job.buffers, job.images, &sequential, &.{});
+        }
+        @memset(&color, 0);
+        try device.drawBatchSpirv(long_jobs[0..count], &color, &.{});
+        if (!std.mem.eql(u8, &sequential, &color)) return error.LongBatchImageMismatch;
+        std.debug.print("PASS {d}-draw group matches sequential rendering with a full sampler heap\n", .{count});
     }
-    @memset(&color, 0);
-    try device.drawBatchSpirv(&long_jobs, &color, &.{});
-    if (!std.mem.eql(u8, &sequential, &color)) return error.LongBatchImageMismatch;
-    std.debug.print("PASS 64-draw group: repeated immutable inputs, complete output matches sequential rendering\n", .{});
+    const saved_color = color;
+    long_jobs[long_jobs.len - 1].images = jobs[0].images;
+    if (device.drawBatchSpirv(&long_jobs, &color, &.{})) |_| return error.SamplerHeapOverflowAccepted else |_| {}
+    if (!std.mem.eql(u8, &saved_color, &color)) return error.FailedBatchPublishedPixels;
     std.debug.print("PASS batched graphics: 144 full color/depth comparisons, 1..8 draws, D16/D32, read/write depth, padded/contiguous rows, blend/scissor/mask changes, pool pressure and recovery after invalid second shader\n", .{});
 }
 
@@ -4275,7 +4324,7 @@ fn guestResourcesProbe(allocator: std.mem.Allocator, staging_limit: usize, uploa
     renderer.draw_batch_limit = 1;
     memory.* = saved_memory;
     state = saved_state;
-    std.debug.print("PASS queued resource snapshots: 64 draws with changing and repeated sampled/uniform inputs match sequential rendering at limits 1, 8 and 64\n", .{});
+    std.debug.print("PASS {d} draws with changing and repeated sampled/uniform inputs match sequential rendering at limits 1, 8 and {d}\n", .{ d3d12.max_draw_batch, d3d12.max_draw_batch });
     const baseline = memory.data[0x2000..0x5000].*;
     for ([_]f32{ 32.5, 32.5, -18.5, 18.5, 1, 0 }, 0..) |value, i| try state.writeRegister(.context, 0x10f + @as(u32, @intCast(i)), @bitCast(value));
     @memset(memory.data[0x2000..0x5000], 0);
