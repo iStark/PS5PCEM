@@ -1,3 +1,6 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<!-- Copyright (C) 2026 Artur Strazewicz -->
+
 # Project status and compatibility
 
 [← Documentation index](README.md) · [Project README](../README.md)
@@ -23,6 +26,7 @@ supplied locally and is not included in this repository.
 
 | Title | Status | Notes |
 |---|---|---|
+| **Jusant**<br><img src="images/jusant-moltenvk-2027-01-02.png" width="240" alt="DON’T NOD logo during Jusant startup"> | **Startup · studio logo** | **January 2, 2027 · PPSA10264 · Intel MacBook Pro · MoltenVK 1.4.2**. A development build rendered the DON’T NOD logo on the Radeon Pro 555X. Startup remains very slow. The main menu and gameplay are unverified. [Screenshot and test setup](#jusant-on-macbook-pro-with-moltenvk) · [Measurements and GPU restart](development/jusant-moltenvk-2027-01-02.md) |
 | **Gothic II Complete Classic**<br><img src="images/gothic-ii-vulkan-2026-12-15.jpg" width="240" alt="Campfire under a large rock in the opening cinematic"> | **Intro and menus** | **December 15, 2026 · PPSA26050 v01.000.000 · Vulkan**. Both logos, the main menu and the New Game cinematic render. The duplicate image in the upper left is gone. The first conversation with Xardas shows text over a dark background. The 3D scene is missing. [Test details](#gothic-ii-complete-classic-on-vulkan) |
 | **Record of Lodoss War -Deedlit in Wonder Labyrinth-**<br><img src="images/record-of-lodoss-war-vulkan-2026-12-13.jpg" width="240" alt="Deedlit jumping beside the glowing save statue in Stage 1"> | **Playable · Completable** | **December 13, 2026 · PPSA05347 v01.000.001 · Vulkan**. The project maintainer assigned this grade. After the audio startup fix, all eight launches reached the first frame in **1.46–1.92 seconds**. Loading Stage 1, movement, jumping and sword attacks were verified. [Test and gameplay screenshot](#record-of-lodoss-war-vulkan-gameplay) |
 | **Severed Steel**<br><img src="images/severed-steel-vulkan-2026-12-13.jpg" width="240" alt="Severed Steel jump tutorial with a blue stripe on the climbable wall"> | **Playable · Completable** | **December 13, 2026 · PPSA05106 v01.000.000 · Vulkan**. The project maintainer assigned this grade. The [development build](https://github.com/iStark/PS5PCEM/commit/850959cf70c7b9be7c04239e22fc963f4c1bab44) averaged **21.55 FPS** in the jump tutorial, up from 11.00 FPS in the same scene. This run used `-noraytracing` and covered one scene. [Benchmark and screenshot](#severed-steel-vulkan-gameplay) · [Earlier fixes and workaround](development/severed-steel-startup-2026-10-21.md) |
@@ -61,6 +65,14 @@ supplied locally and is not included in this repository.
 | **Ghost of Yōtei**<br><img src="images/yotei-color-routing-post-tree-2026-10-05.png" width="240" alt="October 5 capture: responsive pause overlay over the incomplete post-tree cinematic"> | **Intro · setup · post-tree cinematic and illustrated movie · character control unconfirmed** | **October 13 development checkpoint:** the tree/settings interval presents **38 frames in 30.001 seconds (1.27 FPS)**. Shared renderer changes reduce redundant Vulkan commands and array-layer copies, index pending shader metadata, compact large snapshot shaders and limit retained CPU frame capacity. Native checks pass; two complete compute replays match every captured buffer. Tree streaks, lighting defects, high memory use and expensive first-use pipeline creation remain. An earlier BVH traversal stall is still unresolved; synchronized captures do not prove it fixed. No controlled FPS improvement or character control is established. Runs are stopped; the displayed image is from October 5. [Current changes and validation](development/yotei-renderer-followup-2026-10-13.md) · [October 5 cinematic measurements](development/yotei-cache-memory-2026-10-05.md) · [Earlier measurements and captures](development/yotei-array-layers-2026-10-04.md) |
 
 ## Dated development reports
+
+**January 2, 2027 · Jusant on Intel MacBook Pro · MoltenVK.** On the
+second VideoOut frame, the renderer rejected 66 draws and 5 compute
+dispatches, down from 82 and 17. That frame took **165.0 seconds**, up
+from **43.8 seconds**. These two startup samples do not establish gameplay FPS.
+macOS recorded a Radeon GPU restart during a later texture experiment.
+We removed the experimental path and tested the new 30-second timeout
+with a simulated GPU stall. [Full test report](development/jusant-moltenvk-2027-01-02.md)
 
 **November 14, 2026 — OXIDE Room 104 Vulkan missing geometry:** retain
 initialized scene depth/stencil across shadow passes instead of destroying
@@ -421,6 +433,17 @@ check only, with game execution and compatibility untested.
 [Failure, fix and validation](development/gta3-pkg-extraction-2026-10-02.md).
 
 ## Screenshots
+
+### Jusant on MacBook Pro with MoltenVK
+
+![DON’T NOD logo on the fifth VideoOut frame of Jusant](images/jusant-moltenvk-2027-01-02.png)
+
+*January 2, 2027 · PPSA10264 · Intel MacBook Pro · macOS 15.8.5 ·
+AMD Radeon Pro 555X · Vulkan via MoltenVK 1.4.2 · 3840 × 2160 VideoOut.*
+
+This capture comes from an intermediate development build. The run
+produced ten frames in 225.6 seconds. We have yet to verify the main
+menu, gameplay or startup on Apple Silicon.
 
 ### Gothic II Complete Classic on Vulkan
 

@@ -50,12 +50,24 @@ SDR VideoOut buffers. Disable the toggle to test that path directly. For
 command-line diagnostics, `PS5_MAC_VIDEO_ONLY=1` skips GPU initialization
 and `PS5_HEADLESS=1` disables both GPU rendering and the launcher display.
 
+If the display freezes or macOS reports a GPU restart, turn off **Use
+MoltenVK (experimental)** before retrying. When waiting for a submitted
+frame or compute job, the macOS runner checks the Vulkan timeline after
+30 seconds. It keeps waiting if the counter has advanced. If the counter
+stalls, the runner logs `[gpu timeout]` with the target and observed values
+and exits. The launcher shows a message in the selected language. This
+timeout covers timeline waits only. It cannot reset a stalled driver or
+prevent a system GPU restart. See the [Jusant startup investigation](development/jusant-moltenvk-2027-01-02.md)
+for a recorded Radeon Pro 555X restart and the limits of testing.
+
 Run these checks without a game on a Metal-capable Mac.
 
 ```sh
 zig build vulkan-smoke -- --basic       # Compute, readback and a textured triangle
 zig build vulkan-smoke -- --copy-data   # Translated shaders with multiple buffers
 zig build vulkan-smoke -- --integer-colors  # Mixed color outputs and channel masks
+zig build vulkan-smoke -- --packed-floats   # MIX saturation and untouched halfwords
+zig build vulkan-smoke -- --dual-source-blend  # SRC1 factors and vertex MBCNT
 zig build vulkan-smoke -- --indexed-images  # Dynamic selection across texture views
 zig build vulkan-smoke -- --pipeline-cache  # Background saves during compilation
 zig build vulkan-smoke -- --fragment-coverage
@@ -71,6 +83,19 @@ On macOS the renderer shares a sampler array across seven image types. The
 number of usable slots depends on the device limits. The compute shader
 cache uses a separate directory for this layout. The first launch after
 upgrading may take longer while the renderer compiles shaders.
+
+The dual-source blend probe requires `dualSrcBlend`. It reads back a pixel
+after each of four blend modes using two fragment outputs for one color
+attachment. On macOS the probe also checks `MBCNT` with 4 vertices and 64
+instances. For zero-based, non-indexed draws with at most one wave of
+vertices per instance, the renderer models consecutive guest lanes across
+instances using `InstanceIndex * vertexCount + VertexIndex` modulo the
+guest wave size. Indexed draws and tessellation keep their own paths.
+
+For missing textures, set `PS5_TRACE_RESOURCE_FAILURES=1` to log the shader
+stage, program address, instruction and image slot usage on binding errors.
+Frame tracing (`PS5_TRACE_GRAPHICS_FRAME`) can introduce extra GPU readbacks
+and change timing. Check ordinary VideoOut separately when comparing frames.
 
 The runner uses the macOS uptime clock for guest `RELEASE_MEM` timestamps
 at 100 MHz. These timestamps measure host time at completion. They do not
