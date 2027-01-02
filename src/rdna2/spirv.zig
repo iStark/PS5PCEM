@@ -466,6 +466,9 @@ pub const Options = struct {
     /// shader starts. Other graphics system values remain explicit future
     /// stage-interface work rather than silently receiving zero.
     vertex_index_vgpr: ?u8 = null,
+    /// For sequential vertex draws, count guest lanes in instance-major
+    /// order. Zero means one instance. Null keeps native subgroup numbering.
+    vertex_mbcnt_stride: ?u32 = null,
     tessellation_inputs: ?TessellationInputs = null,
     /// Converts a guest -W..W position export to Vulkan's 0..W clip-depth
     /// convention. Leave clear when PA_CL_CLIP_CNTL selects DX clip space.
@@ -569,6 +572,8 @@ pub const Options = struct {
     /// Fragment EXP MRT0..7 bits. A program without color exports declares
     /// no color outputs; storage-only fragment programs are valid Vulkan.
     color_export_mask: u8 = 0,
+    /// Route EXP MRT0 and MRT1 to Index 0 and 1 of the same float attachment.
+    dual_source_blend: bool = false,
     /// Vulkan location for each compact EXP MRT index; 0xff is not routed.
     color_export_locations: [8]u8 = .{ 0, 1, 2, 3, 4, 5, 6, 7 },
     /// Inferred from EXP.VM. Its EXEC snapshot controls fragment coverage at
@@ -1112,6 +1117,7 @@ const Builder = struct {
     label: u32,
     stage: Stage,
     vertex_index_vgpr: ?u8,
+    vertex_mbcnt_stride: ?u32,
     tessellation_inputs: ?TessellationInputs,
     tess_coord_input: u32 = 0,
     patch_id_input: u32 = 0,
@@ -1319,6 +1325,7 @@ const Builder = struct {
             .label = 0,
             .stage = options.stage,
             .vertex_index_vgpr = options.vertex_index_vgpr,
+            .vertex_mbcnt_stride = options.vertex_mbcnt_stride,
             .tessellation_inputs = options.tessellation_inputs,
             .convert_negative_one_to_one_depth = options.convert_negative_one_to_one_depth,
             .flip_vertex_y = options.flip_vertex_y,
@@ -1446,6 +1453,8 @@ const Builder = struct {
             try self.emit(&self.declarations, 59, &.{ block_pointer, self.gds_memory, 12 }); // OpVariable
         }
 
+        if (options.vertex_mbcnt_stride != null and options.vertex_index_vgpr == null)
+            return Error.InvalidStageInterface;
         if (options.vertex_index_vgpr != null and options.stage != .vertex) {
             return Error.InvalidStageInterface;
         }
@@ -1571,6 +1580,10 @@ const Builder = struct {
                 try self.emit(&self.declarations, 32, &.{ output_pointer, 3, self.vector4_type }); // ptr Output
                 var output_pointers = [3]u32{ output_pointer, 0, 0 };
                 const color_mask = options.color_export_mask;
+                if (options.dual_source_blend and
+                    (color_mask != 3 or options.color_export_locations[0] != 0 or options.color_export_locations[1] != 0 or
+                        options.color_export_types[0] != .float32 or options.color_export_types[1] != .float32))
+                    return Error.InvalidStageInterface;
                 var routed_locations: u8 = 0;
                 for (0..self.color_outputs.len) |slot| {
                     if (color_mask & (@as(u8, 1) << @intCast(slot)) == 0) continue;
@@ -1578,7 +1591,7 @@ const Builder = struct {
                     if (location == 0xff) continue;
                     if (location >= 8) return Error.InvalidStageInterface;
                     const location_bit = @as(u8, 1) << @intCast(location);
-                    if (routed_locations & location_bit != 0) return Error.InvalidStageInterface;
+                    if (routed_locations & location_bit != 0 and !options.dual_source_blend) return Error.InvalidStageInterface;
                     routed_locations |= location_bit;
                     const type_index: usize = switch (options.color_export_types[slot]) {
                         .float32 => 0,
@@ -1593,6 +1606,8 @@ const Builder = struct {
                     const variable = self.id();
                     self.color_outputs[slot] = variable;
                     try self.emit(&self.annotations, 71, &.{ variable, 30, location }); // Location
+                    if (options.dual_source_blend)
+                        try self.emit(&self.annotations, 71, &.{ variable, 32, @intCast(slot) }); // Index
                     try self.emit(&self.declarations, 59, &.{ output_pointers[type_index], variable, 3 }); // OpVariable
                 }
                 var blend_active = false;
@@ -2392,6 +2407,26 @@ const Builder = struct {
         return self.convert(.{ .id = raw, .value_type = .bits32 }, expected);
     }
 
+    fn floatOutputModifiers(self: *Builder, op: operand.Operand, value: u32) Error!u32 {
+        var result = value;
+        if (op.omod != 0) {
+            const mul_bits: u32 = if (op.omod == 1) 0x4000_0000 else if (op.omod == 2) 0x4080_0000 else 0x3f00_0000;
+            const cst = try self.constant(.float32, mul_bits);
+            const mul_res = self.id();
+            try self.emit(&self.body, 133, &.{ self.float_type, mul_res, result, cst });
+            result = mul_res;
+        }
+        if (op.clamp) {
+            const glsl = self.ensureGlslStd450();
+            const zero = try self.constant(.float32, 0);
+            const one = try self.constant(.float32, 0x3f80_0000);
+            const clamped = self.id();
+            try self.emit(&self.body, 12, &.{ self.float_type, clamped, glsl, 43, result, zero, one });
+            result = clamped;
+        }
+        return result;
+    }
+
     fn destination(self: *Builder, op: operand.Operand, value: Value) Error!void {
         if (op.kind == .vgpr and !self.writing_lane) try self.invalidateLaneSpills(op.reg);
         var final_value = value;
@@ -2402,21 +2437,7 @@ const Builder = struct {
         }
         if (op.omod != 0 or op.clamp) {
             if (value.value_type != .float32) return Error.UnsupportedOpcode;
-            if (op.omod != 0) {
-                const mul_bits: u32 = if (op.omod == 1) 0x4000_0000 else if (op.omod == 2) 0x4080_0000 else 0x3f00_0000;
-                const cst = try self.constant(.float32, mul_bits);
-                const mul_res = self.id();
-                try self.emit(&self.body, 133, &.{ self.float_type, mul_res, final_value.id, cst });
-                final_value.id = mul_res;
-            }
-            if (op.clamp) {
-                const glsl = self.ensureGlslStd450();
-                const zero = try self.constant(.float32, 0);
-                const one = try self.constant(.float32, 0x3f80_0000);
-                const clamped = self.id();
-                try self.emit(&self.body, 12, &.{ self.float_type, clamped, glsl, 43, final_value.id, zero, one });
-                final_value.id = clamped;
-            }
+            final_value.id = try self.floatOutputModifiers(op, final_value.id);
         }
         const index = registerIndex(op) orelse {
             // Writes to SCC/VCC/EXEC are tracked separately or ignored.
@@ -3492,7 +3513,11 @@ const Builder = struct {
             half.sdwa_sel = 4;
             half.sdwa_dst_unused = 2;
         }
-        try self.destinationPackedF16(half, try self.packF16Low(value));
+        // Apply modifiers before rounding. Only the selected half is written.
+        const modified = try self.floatOutputModifiers(half, value);
+        half.clamp = false;
+        half.omod = 0;
+        try self.destination(half, .{ .id = try self.packF16Low(modified), .value_type = .bits32 });
     }
 
     /// VOP3P CLAMP applies independently to both packed f16 results. The
@@ -3502,37 +3527,7 @@ const Builder = struct {
         var result = packed_bits;
         if (op.clamp or op.omod != 0) {
             var pair = try self.unpackF16Pair(result);
-            if (op.omod != 0) {
-                const factor_bits: u32 = if (op.omod == 1)
-                    @bitCast(@as(f32, 2.0))
-                else if (op.omod == 2)
-                    @bitCast(@as(f32, 4.0))
-                else
-                    @bitCast(@as(f32, 0.5));
-                const factor = try self.constant(.float32, factor_bits);
-                for (&pair) |*component| {
-                    const scaled = self.id();
-                    try self.emit(&self.body, 133, &.{ self.float_type, scaled, component.*, factor });
-                    component.* = scaled;
-                }
-            }
-            if (op.clamp) {
-                const zero = try self.constant(.float32, @bitCast(@as(f32, 0.0)));
-                const one = try self.constant(.float32, @bitCast(@as(f32, 1.0)));
-                for (&pair) |*component| {
-                    const clamped = self.id();
-                    try self.emit(&self.body, 12, &.{
-                        self.float_type,
-                        clamped,
-                        self.ensureGlslStd450(),
-                        43,
-                        component.*,
-                        zero,
-                        one,
-                    }); // FClamp
-                    component.* = clamped;
-                }
-            }
+            for (&pair) |*component| component.* = try self.floatOutputModifiers(op, component.*);
             result = try self.packF16Pair(pair[0], pair[1]);
         }
         var plain = op;
@@ -3624,33 +3619,6 @@ const Builder = struct {
         if (op.negate_hi or op.absolute) value = try self.glslFloatUnaryValue(4, value);
         if (op.negate) value = try self.floatNegateValue(value);
         return value;
-    }
-
-    fn insertF16Half(self: *Builder, current: u32, value: u32, high: bool) Error!u32 {
-        const packed_half = try self.packF16Low(value);
-        if (high) {
-            const shifted = self.id();
-            try self.emit(&self.body, 196, &.{ self.bits_type, shifted, packed_half, try self.constant(.bits32, 16) });
-            const preserved = try self.andBits(current, 0xffff);
-            const result = self.id();
-            try self.emit(&self.body, 197, &.{ self.bits_type, result, preserved, shifted });
-            return result;
-        }
-        const preserved = try self.andBits(current, 0xffff_0000);
-        const low = try self.andBits(packed_half, 0xffff);
-        const result = self.id();
-        try self.emit(&self.body, 197, &.{ self.bits_type, result, preserved, low });
-        return result;
-    }
-
-    fn madMixF16(self: *Builder, inst: instruction.Instruction, high: bool) Error!void {
-        const a = try self.mixSourceF32(inst.src0);
-        const b = try self.mixSourceF32(inst.src1);
-        const c = try self.mixSourceF32(inst.src2);
-        const result = self.id();
-        try self.emit(&self.body, 12, &.{ self.float_type, result, self.ensureGlslStd450(), 50, a, b, c });
-        const current = try self.source(inst.dst, .bits32);
-        try self.destination(inst.dst, .{ .id = try self.insertF16Half(current, result, high), .value_type = .bits32 });
     }
 
     fn halfU16(self: *Builder, bits: u32, high: bool) Error!u32 {
@@ -3822,7 +3790,20 @@ const Builder = struct {
     fn maskedBitCount(self: *Builder, inst: instruction.Instruction, high_half: bool) Error!void {
         const bits = try self.source(inst.src0, .bits32);
         const addend = try self.source(inst.src1, .bits32);
-        const lane = try self.currentLaneId();
+        const lane = if (self.vertex_mbcnt_stride) |stride| blk: {
+            // Reload the immutable input. The shader may have overwritten the
+            // ABI VGPR before executing either half of the count.
+            const vertex = self.id();
+            try self.emit(&self.body, 61, &.{ self.signed_type, vertex, self.vertex_index_input });
+            var index = try self.convert(.{ .id = vertex, .value_type = .sint32 }, .bits32);
+            if (stride != 0) {
+                const instance = self.id();
+                try self.emit(&self.body, 61, &.{ self.signed_type, instance, self.instance_index_input });
+                const ordinal = try self.convert(.{ .id = instance, .value_type = .sint32 }, .bits32);
+                index = try self.addBits(index, try self.multiplyBits(ordinal, try self.constant(.bits32, stride)));
+            }
+            break :blk try self.andBits(index, if (self.wave32) 31 else 63);
+        } else try self.currentLaneId();
         const relative = if (high_half) blk: {
             const shifted = self.id();
             try self.emit(&self.body, 130, &.{ self.bits_type, shifted, lane, try self.constant(.bits32, 32) });
@@ -5721,6 +5702,14 @@ const Builder = struct {
             b,
             c,
         });
+        if (inst.opcode == .v_mad_mixlo_f16 or inst.opcode == .v_mad_mixhi_f16) {
+            // MIX writes a single half. The partial-register path preserves the
+            // other half without requiring an initialized destination as input.
+            var half = inst.dst;
+            half.sdwa_sel = if (inst.opcode == .v_mad_mixhi_f16) 5 else 4;
+            half.sdwa_dst_unused = 2;
+            return self.destinationF16(half, result);
+        }
         try self.destination(inst.dst, .{ .id = result, .value_type = .float32 });
     }
 
@@ -12036,7 +12025,7 @@ const Builder = struct {
             .v_mad_i32_i24 => try self.mad24(inst, true),
             .v_mad_u32_u24 => try self.mad24(inst, false),
             .v_mad_u64_u32 => try self.madU64U32(inst),
-            .v_fma_f32 => try self.fmaFloat(inst),
+            .v_fma_f32, .v_mad_mixlo_f16, .v_mad_mixhi_f16 => try self.fmaFloat(inst),
             .v_fma_f64 => try self.fmaFloat64(inst),
             .v_fma_f16 => try self.fmaF16(inst),
             .v_dot2c_f32_f16 => try self.dot2PackedF16(inst),
@@ -12084,8 +12073,6 @@ const Builder = struct {
             .v_pk_mad_u16 => try self.packedIntegerMad(inst, false),
             .v_fmac_f16 => try self.fmacF16(inst),
             .v_fmamk_f16, .v_fmaak_f16 => try self.fmaF16(inst),
-            .v_mad_mixlo_f16 => try self.madMixF16(inst, false),
-            .v_mad_mixhi_f16 => try self.madMixF16(inst, true),
             .v_rcp_f16 => try self.reciprocalF16(inst),
             .v_rsq_f16 => try self.unaryF16(inst, 32),
             .v_sqrt_f16 => try self.unaryF16(inst, 31),
@@ -14013,7 +14000,8 @@ fn translateInstructions(
         }
         if (candidate.opcode == .v_writelane_b32 or candidate.opcode == .v_readlane_b32 or
             candidate.opcode == .v_permlane16_b32 or candidate.opcode == .v_permlanex16_b32 or
-            candidate.opcode == .v_mbcnt_lo_u32_b32 or candidate.opcode == .v_mbcnt_hi_u32_b32 or
+            (effective.vertex_mbcnt_stride == null and
+                (candidate.opcode == .v_mbcnt_lo_u32_b32 or candidate.opcode == .v_mbcnt_hi_u32_b32)) or
             candidate.opcode == .ds_swizzle_b32 or
             candidate.opcode == .ds_permute_b32 or
             candidate.opcode == .ds_bpermute_b32)
@@ -15103,6 +15091,61 @@ test "packed integer add and mad mix lower" {
     try std.testing.expect(containsOpcode(module.words, 12)); // GLSL Fma / pack
 }
 
+test "vertex MBCNT can count both mask halves from the original vertex index" {
+    const decoder = @import("decoder.zig");
+    const code = [_]u32{
+        0xd765_0005, 0x0001_00c1, // v5 = mbcnt_lo(-1, 0)
+        0xd766_0005, 0x0002_0ac1, // v5 = mbcnt_hi(-1, v5)
+        0xf800_08cf, 0x0505_0505, // exp pos0
+        0xbf81_0000,
+    };
+    var program = try decoder.decodeProgram(std.testing.allocator, &code);
+    defer program.deinit(std.testing.allocator);
+    var options = Options{ .stage = .vertex, .vertex_index_vgpr = 5 };
+    var native = try translate(std.testing.allocator, &program, options);
+    defer native.deinit(std.testing.allocator);
+    try std.testing.expect(containsDecoration(native.words, 11, 41));
+    options.vertex_mbcnt_stride = 0;
+    var indexed = try translate(std.testing.allocator, &program, options);
+    defer indexed.deinit(std.testing.allocator);
+    try std.testing.expect(!containsDecoration(indexed.words, 11, 41));
+    try std.testing.expect(containsDecoration(indexed.words, 11, 42));
+    try std.testing.expectEqual(@as(usize, 2), countOpcode(indexed.words, 205));
+    options.vertex_mbcnt_stride = 4;
+    var instanced = try translate(std.testing.allocator, &program, options);
+    defer instanced.deinit(std.testing.allocator);
+    try std.testing.expect(!containsDecoration(instanced.words, 11, 41));
+    try std.testing.expect(containsDecoration(instanced.words, 11, 43));
+    try std.testing.expect(countOpcode(instanced.words, 132) > countOpcode(indexed.words, 132));
+    options.vertex_index_vgpr = null;
+    try std.testing.expectError(Error.InvalidStageInterface, translate(std.testing.allocator, &program, options));
+}
+
+test "clamped MIX and first half writes above v63 lower without reading an undefined VGPR" {
+    const decoder = @import("decoder.zig");
+    const code = [_]u32{
+        0xcc21_8002, 0x0c09_e6f2, // clamped MIXLO with inline constants
+        0xcc21_4067, 0x0a00_d4ff, 0x0000_acb8, // first write to v103
+        0xcc21_c00c, 0x1202_566a, // clamped MIXLO with VCC
+        0xcc22_8068, 0x0c09_e6f2, // first write to the high half of v104
+        0xbf81_0000,
+    };
+    var program = try decoder.decodeProgram(std.testing.allocator, &code);
+    defer program.deinit(std.testing.allocator);
+    var module = try translate(std.testing.allocator, &program, .{ .stage = .compute });
+    defer module.deinit(std.testing.allocator);
+    var clamps: usize = 0;
+    var index: usize = 5;
+    while (index < module.words.len) {
+        const word = module.words[index];
+        const len = word >> 16;
+        try std.testing.expect(len > 0 and index + len <= module.words.len);
+        if (word & 0xffff == 12 and len >= 5 and module.words[index + 4] == 43) clamps += 1;
+        index += len;
+    }
+    try std.testing.expectEqual(@as(usize, 3), clamps);
+}
+
 test "scalar bit scan popcount and quad mask lower" {
     const decoder = @import("decoder.zig");
     const code = [_]u32{
@@ -15808,6 +15851,20 @@ test "fragment MRT0 and MRT1 export distinct color locations" {
 
     try std.testing.expectEqual(@as(usize, 2), countOpcode(module.words, 62)); // OpStore MRT0 and MRT1
     try std.testing.expectEqual(@as(usize, 3), countOpcode(module.words, 71)); // FragCoord + Location 0 + Location 1
+
+    var options = Options{ .stage = .fragment };
+    options.color_export_locations[1] = 0;
+    try std.testing.expectError(Error.InvalidStageInterface, translate(std.testing.allocator, &program, options));
+    options.dual_source_blend = true;
+    var dual = try translate(std.testing.allocator, &program, options);
+    defer dual.deinit(std.testing.allocator);
+    try std.testing.expect(containsDecoration(dual.words, 30, 0));
+    try std.testing.expect(!containsDecoration(dual.words, 30, 1));
+    try std.testing.expect(containsDecoration(dual.words, 32, 0));
+    try std.testing.expect(containsDecoration(dual.words, 32, 1));
+    try std.testing.expectEqual(@as(usize, 2), countOpcode(dual.words, 62));
+    options.color_export_types[1] = .uint32;
+    try std.testing.expectError(Error.InvalidStageInterface, translate(std.testing.allocator, &program, options));
 }
 
 test "fragment EXEC restore from an unavailable hardware SGPR is a no-op" {

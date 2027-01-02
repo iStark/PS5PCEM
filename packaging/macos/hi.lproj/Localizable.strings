@@ -30,6 +30,7 @@
 "Launch" = "चलाएँ";
 "Launch options" = "लॉन्च विकल्प";
 "Library" = "लाइब्रेरी";
+"MoltenVK timed out. Turn it off in Settings → Launch options before trying again." = "MoltenVK ने समय पर जवाब नहीं दिया। दोबारा कोशिश करने से पहले सेटिंग्स → लॉन्च विकल्प में इसे बंद करें।";
 "List" = "सूची";
 "No eboot.bin found. Choose an extracted game or a valid ZAR archive." = "eboot.bin नहीं मिला। निकाला हुआ गेम या मान्य ZAR आर्काइव चुनें।";
 "No favorites yet" = "अभी कोई पसंदीदा गेम नहीं है";

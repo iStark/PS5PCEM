@@ -48,10 +48,15 @@ struct LauncherTests {
         precondition(keys.contains("Language") && keys.contains("Add game…") && keys.contains("Launch") && LauncherLanguage.allCases.count == 12)
         precondition(keys.contains("Some games may show a black screen."))
         precondition(keys.contains("Use MoltenVK (experimental)"))
+        let timeoutLog = Data("[gpu timeout] MoltenVK did not complete the wait within 30s\nother\nlog\nlines".utf8)
+        let timeoutMessage = gameFailureSummary(timeoutLog)
+        precondition(timeoutMessage.hasPrefix("MoltenVK") && keys.contains(timeoutMessage))
         precondition(keys.contains("A game thread stopped unexpectedly."))
         for language in LauncherLanguage.allCases where language != .english {
             let translations = language.translations(in: bin)
             precondition(Set(translations.keys) == keys && translations.values.allSatisfy { !$0.isEmpty })
+            let summary = gameFailureSummary(timeoutLog, localize: { translations[$0] ?? $0 })
+            precondition(summary == translations[timeoutMessage])
         }
         guard let zar = Game.scan(root, probe: probe, language: "ru-BY") else {
             preconditionFailure("The bundled zar-info could not inspect the test archive")

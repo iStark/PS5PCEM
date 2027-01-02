@@ -30,6 +30,7 @@
 "Launch" = "起動";
 "Launch options" = "起動オプション";
 "Library" = "ライブラリ";
+"MoltenVK timed out. Turn it off in Settings → Launch options before trying again." = "MoltenVK がタイムアウトしました。「設定」→「起動オプション」で MoltenVK をオフにしてから、もう一度お試しください。";
 "List" = "リスト";
 "No eboot.bin found. Choose an extracted game or a valid ZAR archive." = "eboot.bin がありません。展開したゲームか有効な ZAR アーカイブを選択してください。";
 "No favorites yet" = "お気に入りはまだありません";

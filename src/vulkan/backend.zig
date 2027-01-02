@@ -299,6 +299,13 @@ pub const NativeWindow = struct {
 };
 
 pub const Options = struct {
+    /// Only for isolated runners that can terminate without releasing live GPU resources.
+    pub const TimelineWatchdog = struct {
+        interval_ns: u64,
+        stop: *const fn (target: u64, observed: u64) noreturn,
+    };
+
+    timeline_watchdog: ?TimelineWatchdog = null,
     sampled_update_after_bind: bool = true,
     enable_validation: bool = builtin.mode == .Debug,
     /// Diagnostic-only fixed shaders used to prove the DCB graphics submission
@@ -6848,6 +6855,7 @@ pub const Renderer = struct {
     renderdoc_first_flip: u64 = 0,
     renderdoc_last_flip: u64 = 0,
     trace_resource_failures: bool,
+    timeline_watchdog: ?Options.TimelineWatchdog,
     trace_buffer_address: u64 = 0,
     trace_buffer_size: usize = 0,
     trace_buffer_watches: [64]struct { address: u64 = 0, size: usize = 0 } = @splat(.{}),
@@ -6856,6 +6864,7 @@ pub const Renderer = struct {
     sampled_image_nonuniform_indexing: bool,
     storage_buffer_nonuniform_indexing: bool,
     fragment_stores_and_atomics: bool = false,
+    dual_src_blend: bool = false,
     capture_extended_progress_frames: bool,
     shader_ir_enabled: bool,
     shader_ssa_optimization_enabled: bool,
@@ -7545,6 +7554,9 @@ pub const Renderer = struct {
         if (supported_features.values[vk.feature_independent_blend] != 0) {
             enabled_features.values[vk.feature_independent_blend] = vk.true_value;
         }
+        if (supported_features.values[vk.feature_dual_src_blend] != 0) {
+            enabled_features.values[vk.feature_dual_src_blend] = vk.true_value;
+        }
         if (supported_features.values[vk.feature_shader_storage_image_extended_formats] != 0) {
             enabled_features.values[vk.feature_shader_storage_image_extended_formats] = vk.true_value;
         }
@@ -8022,10 +8034,12 @@ pub const Renderer = struct {
             .renderdoc_first_flip = options.renderdoc_first_flip,
             .renderdoc_last_flip = options.renderdoc_last_flip,
             .trace_resource_failures = options.trace_resource_failures,
+            .timeline_watchdog = options.timeline_watchdog,
             .trace_buffer_address = options.trace_buffer_address,
             .trace_buffer_size = options.trace_buffer_size,
             .sampled_image_nonuniform_indexing = sampled_image_nonuniform_indexing,
             .storage_buffer_nonuniform_indexing = storage_buffer_nonuniform_indexing,
+            .dual_src_blend = enabled_features.values[vk.feature_dual_src_blend] != 0,
             .fragment_stores_and_atomics = enabled_features.values[vk.feature_fragment_stores_and_atomics] != 0,
             .capture_extended_progress_frames = options.capture_extended_progress_frames,
             .shader_ir_enabled = options.enable_shader_ir,
@@ -16532,8 +16546,10 @@ pub const Renderer = struct {
             // Integer attachments reject colour blending; Yotei's ID plane is
             // R32_UINT and the G-buffer pass that fills it has blend off already.
             const integer_color = colorTargetExportType(color.descriptor) != .float32;
-            result.blend_enables[slot] = @intFromBool(blend.enabled and !integer_color);
-            if (!blend.enabled) continue;
+            // Inactive slots may retain SRC1 factors from a previous pass.
+            // Keep them out of both the Vulkan pipeline and the shader interface.
+            if (!blend.enabled or integer_color or result.color_write_masks[slot] == 0) continue;
+            result.blend_enables[slot] = 1;
             result.source_color_blend_factors[slot] = try vulkanBlendFactor(blend.color_source);
             result.destination_color_blend_factors[slot] = try vulkanBlendFactor(blend.color_destination);
             result.color_blend_operations[slot] = try vulkanBlendOperation(blend.color_operation);
@@ -16549,7 +16565,7 @@ pub const Renderer = struct {
                 try vulkanBlendOperation(blend.alpha_operation)
             else
                 result.color_blend_operations[slot];
-            if (!integer_color) try mergeBlendConstants(result, slot, colorTargetExportMapping(color.descriptor), colorTargetComponentCount(color.descriptor.format) orelse 4, logical_constants, &constant_requirements);
+            try mergeBlendConstants(result, slot, colorTargetExportMapping(color.descriptor), colorTargetComponentCount(color.descriptor.format) orelse 4, logical_constants, &constant_requirements);
         }
         result.color_attachment_count = highest + 1;
     }
@@ -16667,6 +16683,23 @@ pub const Renderer = struct {
         result.depth_bias_constant_bits = @bitCast(raster.depth_bias_front_offset * constant_scale);
         // PA_SU_POLY_OFFSET_*_SCALE measures slope at 1/16 pixel precision.
         result.depth_bias_slope_bits = @bitCast(raster.depth_bias_front_scale / 16.0);
+    }
+
+    fn usesDualSourceBlend(state: *const GraphicsPipelineState, supported: bool) Error!bool {
+        for (0..state.color_attachment_count) |slot| {
+            if (state.blend_enables[slot] == 0) continue;
+            // VkBlendFactor values 15..18 consume a second fragment output.
+            const factors = [_]u32{
+                state.source_color_blend_factors[slot], state.destination_color_blend_factors[slot],
+                state.source_alpha_blend_factors[slot], state.destination_alpha_blend_factors[slot],
+            };
+            for (factors) |factor| {
+                if (factor < 15 or factor > 18) continue;
+                if (!supported or slot != 0 or state.color_attachment_count != 1) return Error.UnsupportedGraphicsState;
+                return true;
+            }
+        }
+        return false;
     }
 
     fn vulkanBlendFactor(factor: u5) Error!u32 {
@@ -26450,6 +26483,7 @@ pub const Renderer = struct {
             bound_colors[0..bound_color_count],
             &packed_unorm_blend,
         );
+        const dual_source_blend = try usesDualSourceBlend(&pipeline_state, self.dual_src_blend);
         pipeline_state.topology = guestPrimitiveTopology(render_state.primitive_type, draw);
         if (tessellation) |tess| {
             pipeline_state.tessellation_control_points = tess.config.control_points;
@@ -26648,8 +26682,12 @@ pub const Renderer = struct {
         const need_reuse_keys = self.reuse_graphics_resources and
             (stream_base != null or self.draw_reuse_valid or !@atomicLoad(bool, &adaptive_draw_reuse_capture, .monotonic) or
                 self.draw_reuse_admission.wantsCapture());
+        const vertex_mbcnt_stride = if (builtin.os.tag == .macos and tessellation == null)
+            vertexMbcntStride(draw, graphicsWave32(state, vertex_stage), vertex_analysis.program.instructions.items)
+        else
+            null;
         const draw_input_key = if (need_reuse_keys)
-            drawReuseInputKey(state, pipeline_state, vertex_stage, render_state.primitive_type, vertex_analysis, fragment_analysis)
+            drawReuseInputKey(state, pipeline_state, vertex_stage, render_state.primitive_type, vertex_analysis, fragment_analysis, vertex_mbcnt_stride)
         else
             0;
         const draw_epoch = if (memory.gpu_tracking_epoch) |query| query(memory.context) else 0;
@@ -27612,7 +27650,13 @@ pub const Renderer = struct {
         var packed_color_exports: [gpu.resources.color_target_count]rdna2.spirv.PackedColorExport = @splat(.float16);
         var packed_unorm_blend_exports: [gpu.resources.color_target_count]u32 = @splat(0);
         const shader_color_format = state.readRegister(.context, 0x1c5) orelse 0;
-        const color_export_locations = gpu.resources.colorExportLocations(render_state.shader_mask, shader_color_format);
+        var color_export_locations = gpu.resources.colorExportLocations(render_state.shader_mask, shader_color_format);
+        if (dual_source_blend) {
+            // EXP MRT1 supplies the second blend input, including when
+            // CB_SHADER_MASK describes only the single bound attachment.
+            color_export_locations[0] = 0;
+            color_export_locations[1] = 0;
+        }
         for (&packed_color_exports, 0..) |*format, slot| {
             format.* = switch ((shader_color_format >> @as(u5, @intCast(slot * 4))) & 0xf) {
                 5 => .unorm16,
@@ -27666,6 +27710,7 @@ pub const Renderer = struct {
             .infer_fragment_parameter_mask = false,
             .color_export_mappings = color_export_mappings,
             .color_export_locations = color_export_locations,
+            .dual_source_blend = dual_source_blend,
             .color_export_types = color_export_types,
             .packed_color_exports = packed_color_exports,
             .packed_unorm_blend = packed_unorm_blend_exports,
@@ -28000,6 +28045,7 @@ pub const Renderer = struct {
                     .buffer_atomic_acq_rel = self.device_info.needsAtomicRmwOrdering(),
                     .omit_unobserved_exec_selects = @atomicLoad(bool, &omit_unobserved_exec_selects, .monotonic),
                     .wave32 = graphicsWave32(state, vertex_stage),
+                    .vertex_mbcnt_stride = vertex_mbcnt_stride,
                     .program_address = if (gpu.resource_checkpoints.hasStaticCalls(vertex_instructions, if (vertex_analysis.resource_checkpoints) |*plan| plan else null)) vertex_address else 0,
                     // The PS5 NGG/export ABI supplies S_NGG_VERTEX_INDEX in v5;
                     // ordinary VS programs retain the legacy v0 convention.
@@ -29057,6 +29103,12 @@ pub const Renderer = struct {
         while (sampled_instructions.next()) |instruction_index| {
             var instruction_copy: gpu.ShaderInstruction = undefined;
             const inst = resourceInstruction(&instruction_copy, &instructions[instruction_index]);
+            errdefer if (self.trace_resource_failures or self.traceCurrentGraphicsFrame()) {
+                std.debug.print(
+                    "[vulkan dcb] sampled binding failed: stage={s} program=0x{x} pc=0x{x} op={s} images={d}/{d} mappings={d}/{d}\n",
+                    .{ @tagName(bindings.stage), bindings.program_address, inst.pc, @tagName(inst.opcode), result.image_count, self.device_info.sampled_image_capacity, result.mapping_count, result.mappings.len },
+                );
+            };
             const image_fetch = inst.opcode == .image_load or inst.opcode == .image_load_mip;
             if (inst.src1.kind != .sgpr or inst.src2.kind != .sgpr) {
                 if (log_verbose_gpu) std.debug.print(
@@ -36855,6 +36907,7 @@ pub const Renderer = struct {
             renderer: *Renderer,
             info: *const vk.SemaphoreWaitInfo,
             target: u64,
+            observed: u64,
             pub fn now(_: *@This()) u64 {
                 return hostTimestampNs();
             }
@@ -36867,12 +36920,18 @@ pub const Renderer = struct {
                 const result = renderer.device_functions.get_semaphore_counter_value(renderer.device, renderer.timeline_semaphore, &completed);
                 if (result != vk.success) return result;
                 if (completed > renderer.submitted_tick) return vk.error_device_lost;
+                waiter.observed = completed;
                 return if (completed >= waiter.target) vk.success else vk.timeout;
             }
         };
-        var waiter = Wait{ .renderer = self, .info = &wait_info, .target = tick };
+        var waiter = Wait{ .renderer = self, .info = &wait_info, .target = tick, .observed = self.completed_tick };
         const timeline = @import("timeline_wait.zig");
-        const result = timeline.wait(&waiter, @atomicLoad(u64, &timeline.timeline_poll_budget_ns, .monotonic));
+        const budget = @atomicLoad(u64, &timeline.timeline_poll_budget_ns, .monotonic);
+        const result = if (self.timeline_watchdog) |watchdog| bounded: {
+            const status = timeline.waitForProgress(&waiter, budget, watchdog.interval_ns);
+            if (status == vk.timeout) watchdog.stop(tick, waiter.observed);
+            break :bounded status;
+        } else timeline.wait(&waiter, budget);
         if (result == vk.error_device_lost) {
             self.reportDeviceLost();
             return Error.DeviceLost;
@@ -43929,10 +43988,36 @@ test "graphics Wave32 flags follow the selected hardware stage" {
     try std.testing.expect(!graphicsWave32(&state, .export_shader));
 }
 
-fn drawReuseInputKey(state: *const gpu.State, pipeline: GraphicsPipelineState, stage: gpu.resources.ShaderStage, primitive: u32, vertex: *const gpu.ShaderAnalysis, fragment: *const gpu.ShaderAnalysis) u64 {
+/// Model sequential guest vertices in instance-major order. Only specialize
+/// shaders that use MBCNT. Indexed draws have no such mapping to VertexIndex.
+fn vertexMbcntStride(draw: GuestDraw, wave32: bool, instructions: []const gpu.ShaderInstruction) ?u32 {
+    if (draw.index_count != null or draw.first_vertex != 0 or draw.first_instance != 0 or
+        draw.vertex_count == 0 or draw.vertex_count > @as(u32, if (wave32) 32 else 64)) return null;
+    for (instructions) |*inst| {
+        if (inst.opcode == .v_mbcnt_lo_u32_b32 or inst.opcode == .v_mbcnt_hi_u32_b32)
+            return if (draw.instance_count > 1) draw.vertex_count else 0;
+    }
+    return null;
+}
+
+test "vertex MBCNT specializes sequential draws only and tracks instance stride" {
+    const code = [_]gpu.ShaderInstruction{.{ .opcode = .v_mbcnt_lo_u32_b32 }};
+    const draw = GuestDraw{ .vertex_count = 4, .instance_count = 64 };
+    try std.testing.expectEqual(@as(?u32, 4), vertexMbcntStride(draw, false, &code));
+    try std.testing.expectEqual(@as(?u32, 0), vertexMbcntStride(.{ .vertex_count = 3 }, true, &code));
+    try std.testing.expect(vertexMbcntStride(draw, true, &.{}) == null);
+    try std.testing.expect(vertexMbcntStride(.{ .index_count = 3 }, true, &code) == null);
+    try std.testing.expect(vertexMbcntStride(.{ .vertex_count = 33 }, true, &code) == null);
+    try std.testing.expect(vertexMbcntStride(.{ .first_instance = 1 }, false, &code) == null);
+    try std.testing.expect(vertexMbcntStride(.{ .first_vertex = 4 }, false, &code) == null);
+}
+
+fn drawReuseInputKey(state: *const gpu.State, pipeline: GraphicsPipelineState, stage: gpu.resources.ShaderStage, primitive: u32, vertex: *const gpu.ShaderAnalysis, fragment: *const gpu.ShaderAnalysis, vertex_mbcnt_stride: ?u32) u64 {
     var hasher = std.hash.Wyhash.init(0);
     std.hash.autoHash(&hasher, pipeline.pipelineKey());
     std.hash.autoHash(&hasher, stage);
+    // A replay bypasses translation and must agree on the guest lane layout.
+    std.hash.autoHash(&hasher, vertex_mbcnt_stride);
     std.hash.autoHash(&hasher, primitive);
     std.hash.autoHash(&hasher, graphicsWave32(state, stage));
     std.hash.autoHash(&hasher, graphicsWave32(state, .pixel));

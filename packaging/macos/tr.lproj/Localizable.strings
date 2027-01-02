@@ -30,6 +30,7 @@
 "Launch" = "Başlat";
 "Launch options" = "Başlatma seçenekleri";
 "Library" = "Kütüphane";
+"MoltenVK timed out. Turn it off in Settings → Launch options before trying again." = "MoltenVK zaman aşımına uğradı. Yeniden denemeden önce Ayarlar → Başlatma seçenekleri bölümünden MoltenVK’yi kapatın.";
 "List" = "Liste";
 "No eboot.bin found. Choose an extracted game or a valid ZAR archive." = "eboot.bin bulunamadı. Çıkarılmış bir oyun veya geçerli bir ZAR arşivi seçin.";
 "No favorites yet" = "Henüz favori yok";

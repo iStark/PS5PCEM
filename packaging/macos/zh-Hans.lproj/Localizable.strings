@@ -30,6 +30,7 @@
 "Launch" = "启动";
 "Launch options" = "启动选项";
 "Library" = "游戏库";
+"MoltenVK timed out. Turn it off in Settings → Launch options before trying again." = "MoltenVK 响应超时。请在“设置 → 启动选项”中关闭 MoltenVK 后再试。";
 "List" = "列表";
 "No eboot.bin found. Choose an extracted game or a valid ZAR archive." = "找不到 eboot.bin。请选择已解压的游戏或有效的 ZAR 压缩包。";
 "No favorites yet" = "暂无收藏";

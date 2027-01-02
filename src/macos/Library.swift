@@ -168,8 +168,11 @@ struct LaunchOptions: Codable {
 
 // A guest fault report ends with a memory dump. Prefer the diagnosis and
 // the game's own error, leaving the full register state in game-run.log.
-func gameFailureSummary(_ data: Data) -> String {
+func gameFailureSummary(_ data: Data, localize: (String) -> String = { $0 }) -> String {
     let lines = String(decoding: data, as: UTF8.self).split(whereSeparator: \.isNewline)
+    if lines.contains(where: { $0.hasPrefix("[gpu timeout] MoltenVK ") }) {
+        return localize("MoltenVK timed out. Turn it off in Settings → Launch options before trying again.")
+    }
     if let fault = lines.first(where: { $0.hasPrefix("guest fault: ") }) {
         let detail = lines.last { line in
             (line.hasPrefix("    [stdout] ") || line.hasPrefix("    [stderr] ")) &&

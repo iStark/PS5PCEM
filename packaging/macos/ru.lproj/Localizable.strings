@@ -30,6 +30,7 @@
 "Launch" = "Запустить";
 "Launch options" = "Параметры запуска";
 "Library" = "Библиотека";
+"MoltenVK timed out. Turn it off in Settings → Launch options before trying again." = "MoltenVK не ответил вовремя. Перед повторным запуском отключите его в разделе «Настройки → Параметры запуска».";
 "List" = "Список";
 "No eboot.bin found. Choose an extracted game or a valid ZAR archive." = "Файл eboot.bin не найден. Выберите папку распакованной игры или исправный архив ZAR.";
 "No favorites yet" = "Здесь пока нет игр";

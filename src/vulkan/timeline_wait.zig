@@ -13,8 +13,33 @@ pub export var counter_timeline_completions: u64 = 0;
 /// Bounds on time and call count retain a blocking fallback for long work,
 /// timer regressions and timers whose resolution is coarser than the budget.
 pub fn wait(context: anytype, requested_ns: u64) vk.Result {
+    const result = poll(context, requested_ns);
+    if (result != vk.timeout) return result;
+    return context.call(std.math.maxInt(u64));
+}
+
+/// Allow another interval only when the device has completed more work.
+/// The caller must stop using the device on timeout. A timed-out submission
+/// can still be accessing its resources.
+pub fn waitForProgress(context: anytype, requested_ns: u64, interval_ns: u64) vk.Result {
+    const result = poll(context, requested_ns);
+    if (result != vk.timeout) return result;
+    while (true) {
+        const previous = context.observed;
+        const waited = context.call(interval_ns);
+        if (waited != vk.timeout) return waited;
+        // The signal may have raced the timeout. A counter read alone never
+        // supplies the synchronization of a successful semaphore wait.
+        const ready = context.query();
+        if (ready == vk.success) return context.call(0);
+        if (ready != vk.timeout) return ready;
+        if (context.observed <= previous) return vk.timeout;
+    }
+}
+
+fn poll(context: anytype, requested_ns: u64) vk.Result {
     const budget = @min(requested_ns, 200_000);
-    if (budget == 0) return context.call(std.math.maxInt(u64));
+    if (budget == 0) return vk.timeout;
     const started = context.now();
     for (0..128) |_| {
         const current = context.now();
@@ -34,7 +59,62 @@ pub fn wait(context: anytype, requested_ns: u64) vk.Result {
         if (result != vk.timeout) return result;
         std.atomic.spinLoopHint();
     }
-    return context.call(std.math.maxInt(u64));
+    return vk.timeout;
+}
+
+test "watchdog renews only on progress and never treats a counter read as a completed wait" {
+    const Mock = struct {
+        observed: u64 = 3,
+        counters: []const u64,
+        blocks: usize = 0,
+        polls: usize = 0,
+        query_failure: ?vk.Result = null,
+        blocking_result: vk.Result = vk.timeout,
+        poll_result: vk.Result = vk.success,
+
+        fn now(_: *@This()) u64 {
+            return 0;
+        }
+        fn query(self: *@This()) vk.Result {
+            if (self.query_failure) |err| return err;
+            self.observed = self.counters[0];
+            self.counters = self.counters[1..];
+            return if (self.observed >= 7) vk.success else vk.timeout;
+        }
+        fn call(self: *@This(), timeout: u64) vk.Result {
+            if (timeout == 0) {
+                self.polls += 1;
+                return self.poll_result;
+            }
+            std.debug.assert(timeout == 30 * std.time.ns_per_s);
+            self.blocks += 1;
+            return self.blocking_result;
+        }
+    };
+    const interval = 30 * std.time.ns_per_s;
+    var stuck = Mock{ .counters = &.{3} };
+    try std.testing.expectEqual(vk.timeout, waitForProgress(&stuck, 0, interval));
+    try std.testing.expectEqual(@as(usize, 1), stuck.blocks);
+    try std.testing.expectEqual(@as(usize, 0), stuck.polls);
+    var stalled = Mock{ .counters = &.{ 4, 6, 6 } };
+    try std.testing.expectEqual(vk.timeout, waitForProgress(&stalled, 0, interval));
+    try std.testing.expectEqual(@as(usize, 3), stalled.blocks);
+    for ([_]vk.Result{ vk.success, vk.error_device_lost, vk.timeout }) |result| {
+        var raced = Mock{ .counters = &.{ 5, 7 }, .poll_result = result };
+        try std.testing.expectEqual(result, waitForProgress(&raced, 0, interval));
+        try std.testing.expectEqual(@as(usize, 2), raced.blocks);
+        try std.testing.expectEqual(@as(usize, 1), raced.polls);
+    }
+    var lost = Mock{ .counters = &.{}, .query_failure = vk.error_device_lost };
+    try std.testing.expectEqual(vk.error_device_lost, waitForProgress(&lost, 0, interval));
+    for ([_]vk.Result{ vk.success, vk.error_device_lost }) |result| {
+        var complete = Mock{ .counters = &.{}, .blocking_result = result };
+        try std.testing.expectEqual(result, waitForProgress(&complete, 0, interval));
+    }
+    var immediate = Mock{ .counters = &.{7} };
+    try std.testing.expectEqual(vk.success, waitForProgress(&immediate, 50_000, interval));
+    try std.testing.expectEqual(@as(usize, 0), immediate.blocks);
+    try std.testing.expectEqual(@as(usize, 1), immediate.polls);
 }
 
 test "timeline counter hints retain real waits and bounded fallbacks" {

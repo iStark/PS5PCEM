@@ -4730,7 +4730,7 @@ fn runPackedFloatProbe(allocator: std.mem.Allocator) !void {
                 (@as(u32, @as(u16, @bitCast(@as(f16, @floatCast(high))))) << 16);
         }
     }.pair;
-    const Case = struct { opcode: u32 = 0x20, sel: u32 = 0, hi: u32 = 0, neg: u32 = 0, abs_or_hi_neg: u32 = 0, inline_one: bool = false, inputs: [3]u32, expected: u32 };
+    const Case = struct { opcode: u32 = 0x20, sel: u32 = 0, hi: u32 = 0, neg: u32 = 0, abs_or_hi_neg: u32 = 0, inline_one: bool = false, clamp: bool = false, inputs: [3]u32, expected: u32 };
     const mixed = [3]u32{ @bitCast(@as(f32, 2)), half(3, -4), @bitCast(@as(f32, 0.5)) };
     const packed_inputs = [3]u32{ half(1.5, -2), half(0.5, 4), half(-1, 2) };
     const cases = [_]Case{
@@ -4740,6 +4740,12 @@ fn runPackedFloatProbe(allocator: std.mem.Allocator) !void {
         .{ .sel = 2, .hi = 2, .neg = 2, .abs_or_hi_neg = 2, .inputs = mixed, .expected = @bitCast(@as(f32, -7.5)) },
         .{ .opcode = 0x21, .hi = 2, .inputs = mixed, .expected = 0x3555_0000 | (half(6.5, 0) & 0xffff) },
         .{ .opcode = 0x22, .sel = 2, .hi = 2, .inputs = mixed, .expected = 0xb800 | (half(0, -7.5) & 0xffff_0000) },
+        // A clamped MIX saturates only the selected half. The untouched low
+        // half is -0.5 and would be zeroed by a packed clamp on MIXHI.
+        .{ .opcode = 0x21, .hi = 2, .clamp = true, .inputs = mixed, .expected = 0x3555_3c00 },
+        .{ .opcode = 0x22, .sel = 2, .hi = 2, .clamp = true, .inputs = mixed, .expected = 0x0000_b800 },
+        .{ .opcode = 0x22, .hi = 2, .clamp = true, .inputs = mixed, .expected = 0x3c00_b800 },
+        .{ .opcode = 0x21, .sel = 2, .hi = 2, .clamp = true, .inputs = mixed, .expected = 0x3555_0000 },
         .{ .opcode = 0x0f, .sel = 3, .hi = 5, .neg = 1, .abs_or_hi_neg = 2, .inputs = packed_inputs, .expected = half(6, -2.5) },
         .{ .opcode = 0x10, .sel = 3, .hi = 5, .neg = 1, .abs_or_hi_neg = 2, .inputs = packed_inputs, .expected = half(8, 1) },
         .{ .opcode = 0x0e, .sel = 3, .hi = 5, .neg = 1, .abs_or_hi_neg = 2, .inputs = packed_inputs, .expected = half(7, 3) },
@@ -4751,9 +4757,9 @@ fn runPackedFloatProbe(allocator: std.mem.Allocator) !void {
     for (cases, 0..) |case, index| {
         const program: u32 = 0x100 + @as(u32, @intCast(index)) * 0x100;
         const code = [_]u32{
-            vop1(1, 0, 255),                                                                                          0x3555_b800,
-            0xcc00_0000 | (case.opcode << 16) | (case.sel << 11) | ((case.hi & 4) << 12) | (case.abs_or_hi_neg << 8), @as(u32, if (case.inline_one) 242 else 4) | (5 << 9) | (6 << 18) | ((case.hi & 3) << 27) | (case.neg << 29),
-            0xe070_0000,                                                                                              0x8000_0000,
+            vop1(1, 0, 255),                                                                                                                                       0x3555_b800,
+            0xcc00_0000 | (case.opcode << 16) | (@as(u32, @intFromBool(case.clamp)) << 15) | (case.sel << 11) | ((case.hi & 4) << 12) | (case.abs_or_hi_neg << 8), @as(u32, if (case.inline_one) 242 else 4) | (5 << 9) | (6 << 18) | ((case.hi & 3) << 27) | (case.neg << 29),
+            0xe070_0000,                                                                                                                                           0x8000_0000,
             0xbf81_0000,
         };
         for (code, 0..) |word, i| guest.word(program + i * 4, word);
@@ -4766,7 +4772,7 @@ fn runPackedFloatProbe(allocator: std.mem.Allocator) !void {
         std.debug.print("packed float case {d}: actual=0x{x} expected=0x{x}\n", .{ index, actual, case.expected });
         try std.testing.expectEqual(case.expected, actual);
     }
-    std.debug.print("packed float passed: MIX precision, half selection, ABS/NEG, preserved halves, packed arithmetic and inline constants\n", .{});
+    std.debug.print("packed float passed: MIX precision, half selection, ABS/NEG, CLAMP, preserved halves, packed arithmetic and inline constants\n", .{});
 }
 
 fn runSdwaProbe(allocator: std.mem.Allocator) !void {
@@ -10719,6 +10725,96 @@ fn runMippedColorCase(allocator: std.mem.Allocator, tracked: bool, tiled: bool) 
     std.debug.print("mipped RG32F attachments passed: six rendered levels through 1x1, separate sampled views, resident chain and same-frame rewrite, no target readbacks or texture uploads\n", .{});
 }
 
+fn setupColorProbe(guest: *GuestMemory, state: *gpu.State, second_format: ?u32, second_mask: u32, comptime instanced: bool) !void {
+    const count: usize = if (second_format != null) 2 else 1;
+    const count_lanes = if (@import("builtin").os.tag == .macos) [_]u32{
+        vop1(1, 5, 128), // clobber the ABI input before reconstructing it
+        0xd765_0005, 0x0001_00c1, // mbcnt_lo(-1, 0)
+        0xd766_0005, 0x0002_0ac1, // mbcnt_hi(-1, v5)
+    } else [_]u32{};
+    // Only the last four lanes in each guest wave can cover the center.
+    // XOR maps lanes 60..63 to vertex numbers 0..3. An implementation that
+    // ignores InstanceIndex never reaches those lanes and draws nothing.
+    const select_instance = if (instanced) [_]u32{vop2Source(0x1d, 5, 128 + 60, 5)} else [_]u32{};
+    const vertex = count_lanes ++ select_instance ++ [_]u32{
+        vop1(6, 1, 261), vop1(1, 2, 255),  0x3f80_0000,      vop2(4, 3, 1, 2),
+        vop1(1, 4, 255), 0x3f40_0000,      vop2(8, 5, 3, 4), vop2(8, 6, 3, 3),
+        vop1(1, 7, 255), 0xbfc0_0000,      vop2(8, 6, 6, 7), vop1(1, 8, 255),
+        0x3f40_0000,     vop2(3, 6, 6, 8), vop1(1, 7, 128),  vop1(1, 8, 242),
+        0xf800_08cf,     0x0807_0605,      0xbf81_0000,
+    };
+    for (vertex, 0..) |word, index| guest.word(0x700 + index * 4, word);
+
+    for ([_]gpu.resources.ShaderStage{ .vertex, .pixel }, [_]u32{ 7, 9 }) |stage, address| {
+        try state.writeRegister(.shader, stage.programRegisterBase(), address);
+        try state.writeRegister(.shader, stage.programRegisterBase() + 1, 0);
+    }
+    for (0..count) |slot| {
+        const base: u32 = @intCast(0x318 + slot * 15);
+        try state.writeRegister(.context, base, if (slot == 0) 0x20 else 0x80);
+        try state.writeRegister(.context, base + 1, 7);
+        try state.writeRegister(.context, base + 3, 0);
+        try state.writeRegister(.context, base + 4, if (slot == 0) 10 << 2 else second_format.?);
+        try state.writeRegister(.context, base + 5, 0);
+        try state.writeRegister(.context, 0x390 + @as(u32, @intCast(slot)), 0);
+        try state.writeRegister(.context, 0x3b0 + @as(u32, @intCast(slot)), (63 << 14) | 63);
+        try state.writeRegister(.context, 0x3b8 + @as(u32, @intCast(slot)), 1 << 24);
+    }
+    const context = [_][2]u32{
+        .{ 0x08e, 0xf | (second_mask << 4) }, .{ 0x00c, 0 }, .{ 0x00d, 64 | (64 << 16) }, .{ 0x094, 1 << 31 },
+        .{ 0x095, 64 | (64 << 16) },          .{ 0x1e0, 0 }, .{ 0x200, 0 },               .{ 0x202, (0xcc << 16) | (1 << 4) },
+        .{ 0x204, 0 },                        .{ 0x205, 0 },
+    };
+    for (context) |entry| try state.writeRegister(.context, entry[0], entry[1]);
+    for ([_]f32{ 32, 32, 32, 32, 1, 0 }, 0..) |value, index| try state.writeRegister(.context, 0x10f + @as(u32, @intCast(index)), @bitCast(value));
+}
+
+fn runDualSourceBlendProbe(allocator: std.mem.Allocator) !void {
+    var renderer = try vulkan.Renderer.init(allocator, .{});
+    defer renderer.deinit();
+    if (!renderer.dual_src_blend) return error.DualSourceBlendUnavailable;
+    var guest = GuestMemory{};
+    const backend = renderer.dcbBackend(guest.interface());
+    var state = gpu.State{};
+    const instanced = @import("builtin").os.tag == .macos;
+    try setupColorProbe(&guest, &state, null, 0, instanced);
+    const fragment = [_]u32{
+        vop1(1, 0, 242), // primary = white
+        vop1(1, 1, 255), 0x3e80_0000, // secondary = (0.25, 0.5, 0.75, 0.25)
+        vop1(1, 2, 240), vop1(1, 3, 255),
+        0x3f40_0000,     0xf800_000f,
+        0x0000_0000,     0xf800_081f,
+        0x0103_0201,     0xbf81_0000,
+    };
+    for (fragment, 0..) |word, i| guest.word(0x900 + i * 4, word);
+    try state.writeRegister(.context, 0x08f, 0xf);
+    try state.writeRegister(.context, 0x1c5, 9);
+    var executor = gpu.DcbExecutor{ .state = &state, .backend = backend, .allocator = allocator };
+    const center = 0x2000 + (32 * 64 + 32) * 4;
+    if (instanced) {
+        _ = try executor.execute(&.{ command(gpu.pm4.num_instances, 1), 15, command(gpu.pm4.draw_index_auto, 2), 4, 0 });
+        try renderer.flushPendingGuestWrites();
+        if (renderer.last_draw_error) |err| return err;
+        try std.testing.expectEqual(@as(u32, 0), std.mem.readInt(u32, guest.bytes[center..][0..4], .little));
+    }
+    // Exercise SRC1_COLOR and SRC1_ALPHA with the same pair of EXPs.
+    for ([_]u32{ 15, 16, 17, 18 }, [_][4]u8{
+        .{ 64, 128, 191, 64 }, .{ 191, 128, 64, 191 }, .{ 64, 64, 64, 64 }, .{ 191, 191, 191, 191 },
+    }) |factor, expected| {
+        try state.writeRegister(.context, 0x1e0, (1 << 30) | factor);
+        _ = try executor.execute(&.{
+            command(gpu.pm4.num_instances, 1),   if (instanced) 64 else 1,
+            command(gpu.pm4.draw_index_auto, 2), if (instanced) 4 else 3,
+            0,
+        });
+        try renderer.flushPendingGuestWrites();
+        if (renderer.last_draw_error) |err| return err;
+        const actual = guest.bytes[center..][0..4];
+        std.debug.print("dual source factor {d} RGBA={any}\n", .{ factor, actual });
+        for (expected, actual) |want, got| try std.testing.expect(@abs(@as(i16, got) - want) <= 1);
+    }
+}
+
 fn runIntegerColorProbe(allocator: std.mem.Allocator) !void {
     const Case = struct { format: u32, compressed: bool, words: usize, mask: u32 };
     const cases = [_]Case{
@@ -10733,14 +10829,6 @@ fn runIntegerColorProbe(allocator: std.mem.Allocator) !void {
         defer renderer.deinit();
         var guest = GuestMemory{};
         const backend = renderer.dcbBackend(guest.interface());
-        const vertex = [_]u32{
-            vop1(6, 1, 261), vop1(1, 2, 255),  0x3f80_0000,      vop2(4, 3, 1, 2),
-            vop1(1, 4, 255), 0x3f40_0000,      vop2(8, 5, 3, 4), vop2(8, 6, 3, 3),
-            vop1(1, 7, 255), 0xbfc0_0000,      vop2(8, 6, 6, 7), vop1(1, 8, 255),
-            0x3f40_0000,     vop2(3, 6, 6, 8), vop1(1, 7, 128),  vop1(1, 8, 242),
-            0xf800_08cf,     0x0807_0605,      0xbf81_0000,
-        };
-        for (vertex, 0..) |word, index| guest.word(0x700 + index * 4, word);
         const raw: u32 = if (case.compressed) (if (signed) 0x1234_ff85 else 0x1234_fedc) else if (signed) @bitCast(@as(i32, -1234567)) else 0xff81_2345;
         const first: u32 = if (case.compressed and case.format == 4) (if (signed) @bitCast(@as(i32, -123)) else 0xfedc) else raw;
         const expected = [_]u32{ first, 0x1234_5678, 0xffff_ffff, 0x8000_0000 };
@@ -10756,28 +10844,7 @@ fn runIntegerColorProbe(allocator: std.mem.Allocator) !void {
         };
         for (fragment, 0..) |word, index| guest.word(0x900 + index * 4, word);
         var state = gpu.State{};
-        for ([_]gpu.resources.ShaderStage{ .vertex, .pixel }, [_]u32{ 7, 9 }) |stage, address| {
-            try state.writeRegister(.shader, stage.programRegisterBase(), address);
-            try state.writeRegister(.shader, stage.programRegisterBase() + 1, 0);
-        }
-        for (0..2) |slot| {
-            const base: u32 = @intCast(0x318 + slot * 15);
-            try state.writeRegister(.context, base, if (slot == 0) 0x20 else 0x80);
-            try state.writeRegister(.context, base + 1, 7);
-            try state.writeRegister(.context, base + 3, 0);
-            try state.writeRegister(.context, base + 4, if (slot == 0) 10 << 2 else (case.format << 2) | (@as(u32, if (signed) 5 else 4) << 8));
-            try state.writeRegister(.context, base + 5, 0);
-            try state.writeRegister(.context, 0x390 + @as(u32, @intCast(slot)), 0);
-            try state.writeRegister(.context, 0x3b0 + @as(u32, @intCast(slot)), (63 << 14) | 63);
-            try state.writeRegister(.context, 0x3b8 + @as(u32, @intCast(slot)), 1 << 24);
-        }
-        const context = [_][2]u32{
-            .{ 0x08e, 0xf | (case.mask << 4) }, .{ 0x00c, 0 }, .{ 0x00d, 64 | (64 << 16) }, .{ 0x094, 1 << 31 },
-            .{ 0x095, 64 | (64 << 16) },        .{ 0x1e0, 0 }, .{ 0x200, 0 },               .{ 0x202, (0xcc << 16) | (1 << 4) },
-            .{ 0x204, 0 },                      .{ 0x205, 0 },
-        };
-        for (context) |entry| try state.writeRegister(.context, entry[0], entry[1]);
-        for ([_]f32{ 32, 32, 32, 32, 1, 0 }, 0..) |value, index| try state.writeRegister(.context, 0x10f + @as(u32, @intCast(index)), @bitCast(value));
+        try setupColorProbe(&guest, &state, (case.format << 2) | (@as(u32, if (signed) 5 else 4) << 8), case.mask, false);
         var executor = gpu.DcbExecutor{ .state = &state, .backend = backend, .allocator = allocator };
         _ = try executor.execute(&.{ command(gpu.pm4.draw_index_auto, 2), 3, 0 });
         try renderer.flushPendingGuestWrites();
@@ -15527,6 +15594,10 @@ pub fn main(init: std.process.Init) !void {
         var renderer = try vulkan.Renderer.init(allocator, .{ .enable_validation = true });
         defer renderer.deinit();
         try renderer.probeRgbPreserveAlpha();
+        return;
+    }
+    if (args.len == 2 and std.mem.eql(u8, args[1], "--dual-source-blend")) {
+        try runDualSourceBlendProbe(allocator);
         return;
     }
     if (args.len == 2 and std.mem.eql(u8, args[1], "--blend-constants")) {

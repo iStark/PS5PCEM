@@ -267,6 +267,19 @@ fn presentMacFrame(_: ?*anyopaque, frame: vulkan.PresentedFrame) bool {
     return @import("macos/scanout.zig").presentRgba(frame.width, frame.height, frame.row_pitch_bytes, frame.pixels);
 }
 
+const mac_gpu_stall_seconds = 30;
+
+fn stopUnresponsiveMoltenVK(target: u64, observed: u64) noreturn {
+    // The device may still own guest memory. Skip driver teardown and exit
+    // handlers that could wait on the same queue or release live resources.
+    var buffer: [256]u8 = undefined;
+    const message = std.fmt.bufPrint(&buffer, "[gpu timeout] MoltenVK did not complete the wait within {d}s (target={d}, observed={d}). Disable MoltenVK in Settings > Launch options before retrying.\n", .{
+        mac_gpu_stall_seconds, target, observed,
+    }) catch unreachable;
+    _ = std.c.write(std.c.STDERR_FILENO, message.ptr, message.len);
+    std.c._exit(1);
+}
+
 fn resolveVideoOutBuffer(_: ?*anyopaque, flip: gpu.state.Flip) ?vulkan.DisplayBuffer {
     const registration = runtime.firmware.video_out.resolveFlip(flip) orelse return null;
     return .{
@@ -1389,6 +1402,10 @@ fn run(init: std.process.Init) !bool {
             };
         };
         renderer = vulkan.Renderer.init(allocator, .{
+            .timeline_watchdog = if (builtin.os.tag == .macos) .{
+                .interval_ns = mac_gpu_stall_seconds * std.time.ns_per_s,
+                .stop = stopUnresponsiveMoltenVK,
+            } else null,
             .enable_validation = enable_vulkan_validation,
             .capture_first_graphics_frame = capture_first_graphics_frame,
             .trace_graphics_frame = trace_graphics_frame,

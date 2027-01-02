@@ -292,7 +292,8 @@ final class Launcher: ObservableObject {
                             let limit = 64 * 1024
                             try? reader.seek(toOffset: end > limit ? end - UInt64(limit) : 0)
                             if let bytes = try? reader.read(upToCount: limit) {
-                                self.errorMessage? += "\n\n" + gameFailureSummary(bytes).prefix(450)
+                                let summary = gameFailureSummary(bytes, localize: self.text)
+                                self.errorMessage? += "\n\n" + summary.prefix(450)
                             }
                         }
                     }

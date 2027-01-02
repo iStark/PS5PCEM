@@ -495,6 +495,7 @@ pub const feature_image_cube_array: usize = 2;
 pub const feature_independent_blend: usize = 3;
 pub const feature_geometry_shader: usize = 4;
 pub const feature_tessellation_shader: usize = 5;
+pub const feature_dual_src_blend: usize = 7;
 pub const feature_vertex_pipeline_stores_and_atomics: usize = 25;
 pub const feature_fragment_stores_and_atomics: usize = 26;
 pub const feature_shader_image_gather_extended: usize = 28;

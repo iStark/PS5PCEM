@@ -30,6 +30,7 @@
 "Launch" = "실행";
 "Launch options" = "실행 옵션";
 "Library" = "라이브러리";
+"MoltenVK timed out. Turn it off in Settings → Launch options before trying again." = "MoltenVK 응답 시간이 초과되었습니다. 설정 → 실행 옵션에서 MoltenVK를 끈 후 다시 시도하세요.";
 "List" = "목록";
 "No eboot.bin found. Choose an extracted game or a valid ZAR archive." = "eboot.bin을 찾을 수 없습니다. 압축을 푼 게임이나 올바른 ZAR 파일을 선택하세요.";
 "No favorites yet" = "즐겨찾기가 없습니다";
