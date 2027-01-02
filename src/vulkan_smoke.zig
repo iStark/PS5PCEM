@@ -10136,7 +10136,7 @@ fn runNormalizedColorProbe(allocator: std.mem.Allocator) !void {
         vop1(1, 4, 255), 0x3f40_0000,      vop2(8, 5, 3, 4), vop2(8, 6, 3, 3),
         vop1(1, 7, 255), 0xbfc0_0000,      vop2(8, 6, 6, 7), vop1(1, 8, 255),
         0x3f40_0000,     vop2(3, 6, 6, 8), vop1(1, 7, 128),  vop1(1, 8, 242),
-        vop1(1, 5, 250), 0xff00_e405, // identity DPP shares the graphics lane BuiltIn
+        vop1(1, 5, 250), 0xff00_e405, // identity DPP must work without vertex subgroup support
         0xf800_08cf,     0x0807_0605,
         0xbf81_0000,
     };
@@ -10466,13 +10466,15 @@ fn runPipelineCacheProbe(allocator: std.mem.Allocator) !void {
     try std.testing.expectEqual(first_generation, renderer.pipeline_cache_saver.persisted_generation);
     const first_write = try pipelineCacheTimestamp(io);
     // The newer generation must still be dirty after joining the older save.
-    renderer.flip_callbacks = 127;
+    // Checkpoints are time-based. Expire the interval without a 30 s sleep.
+    renderer.pipeline_cache_saver.last_checkpoint_ns = null;
     try std.testing.expect(backend.vtable.flip.?(backend.context, flip));
     renderer.pipeline_cache_saver.join();
+    try std.testing.expectEqual(renderer.pipeline_cache_generation.load(.acquire), renderer.pipeline_cache_saver.persisted_generation);
     const second_write = try pipelineCacheTimestamp(io);
     try std.testing.expect(first_write != second_write);
     // A periodic request must not rewrite the now unchanged cache.
-    renderer.flip_callbacks = 255;
+    renderer.pipeline_cache_saver.last_checkpoint_ns = null;
     try std.testing.expect(backend.vtable.flip.?(backend.context, flip));
     renderer.pipeline_cache_saver.join();
     try std.testing.expectEqual(second_write, try pipelineCacheTimestamp(io));
@@ -10718,8 +10720,15 @@ fn runMippedColorCase(allocator: std.mem.Allocator, tracked: bool, tiled: bool) 
 }
 
 fn runIntegerColorProbe(allocator: std.mem.Allocator) !void {
-    try runNormalizedColorProbe(allocator);
-    for (0..4) |case_index| {
+    const Case = struct { format: u32, compressed: bool, words: usize, mask: u32 };
+    const cases = [_]Case{
+        .{ .format = 4, .compressed = false, .words = 1, .mask = 1 },
+        .{ .format = 4, .compressed = true, .words = 1, .mask = 1 },
+        .{ .format = 5, .compressed = true, .words = 1, .mask = 3 },
+        .{ .format = 11, .compressed = false, .words = 2, .mask = 3 },
+        .{ .format = 14, .compressed = false, .words = 4, .mask = 15 },
+    };
+    for (cases) |case| for ([_]bool{ false, true }) |signed| {
         var renderer = try vulkan.Renderer.init(allocator, .{});
         defer renderer.deinit();
         var guest = GuestMemory{};
@@ -10732,15 +10741,17 @@ fn runIntegerColorProbe(allocator: std.mem.Allocator) !void {
             0xf800_08cf,     0x0807_0605,      0xbf81_0000,
         };
         for (vertex, 0..) |word, index| guest.word(0x700 + index * 4, word);
-        const signed = case_index % 2 != 0;
-        const compressed = case_index >= 2;
-        const raw: u32 = if (compressed) (if (signed) 0x1234_ff85 else 0x1234_fedc) else if (signed) @bitCast(@as(i32, -1234567)) else 0xff81_2345;
-        const expected: u32 = if (compressed) (if (signed) @bitCast(@as(i32, -123)) else 0xfedc) else raw;
+        const raw: u32 = if (case.compressed) (if (signed) 0x1234_ff85 else 0x1234_fedc) else if (signed) @bitCast(@as(i32, -1234567)) else 0xff81_2345;
+        const first: u32 = if (case.compressed and case.format == 4) (if (signed) @bitCast(@as(i32, -123)) else 0xfedc) else raw;
+        const expected = [_]u32{ first, 0x1234_5678, 0xffff_ffff, 0x8000_0000 };
         const fragment = [_]u32{
             vop1(1, 0, 242), vop1(1, 1, 128), vop1(1, 2, 128), vop1(1, 3, 242),
-            0xf800_000f,                                  0x0302_0100, // float MRT0 remains a different numeric type
-            vop1(1, 4, 255),                              raw,
-            if (compressed) 0xf800_0c13 else 0xf800_0811, 0x0404_0404,
+            0xf800_000f,                                                               0x0302_0100, // float MRT0 remains a different numeric type
+            vop1(1, 4, 255),                                                           raw,
+            vop1(1, 5, 255),                                                           expected[1],
+            vop1(1, 6, 255),                                                           expected[2],
+            vop1(1, 7, 255),                                                           expected[3],
+            (if (case.compressed) @as(u32, 0xf800_0c10) else 0xf800_0810) | case.mask, 0x0706_0504,
             0xbf81_0000,
         };
         for (fragment, 0..) |word, index| guest.word(0x900 + index * 4, word);
@@ -10754,16 +10765,16 @@ fn runIntegerColorProbe(allocator: std.mem.Allocator) !void {
             try state.writeRegister(.context, base, if (slot == 0) 0x20 else 0x80);
             try state.writeRegister(.context, base + 1, 7);
             try state.writeRegister(.context, base + 3, 0);
-            try state.writeRegister(.context, base + 4, if (slot == 0) 10 << 2 else (4 << 2) | (@as(u32, if (signed) 5 else 4) << 8));
+            try state.writeRegister(.context, base + 4, if (slot == 0) 10 << 2 else (case.format << 2) | (@as(u32, if (signed) 5 else 4) << 8));
             try state.writeRegister(.context, base + 5, 0);
             try state.writeRegister(.context, 0x390 + @as(u32, @intCast(slot)), 0);
             try state.writeRegister(.context, 0x3b0 + @as(u32, @intCast(slot)), (63 << 14) | 63);
             try state.writeRegister(.context, 0x3b8 + @as(u32, @intCast(slot)), 1 << 24);
         }
         const context = [_][2]u32{
-            .{ 0x08e, 0x1f },            .{ 0x00c, 0 }, .{ 0x00d, 64 | (64 << 16) }, .{ 0x094, 1 << 31 },
-            .{ 0x095, 64 | (64 << 16) }, .{ 0x1e0, 0 }, .{ 0x200, 0 },               .{ 0x202, (0xcc << 16) | (1 << 4) },
-            .{ 0x204, 0 },               .{ 0x205, 0 },
+            .{ 0x08e, 0xf | (case.mask << 4) }, .{ 0x00c, 0 }, .{ 0x00d, 64 | (64 << 16) }, .{ 0x094, 1 << 31 },
+            .{ 0x095, 64 | (64 << 16) },        .{ 0x1e0, 0 }, .{ 0x200, 0 },               .{ 0x202, (0xcc << 16) | (1 << 4) },
+            .{ 0x204, 0 },                      .{ 0x205, 0 },
         };
         for (context) |entry| try state.writeRegister(.context, entry[0], entry[1]);
         for ([_]f32{ 32, 32, 32, 32, 1, 0 }, 0..) |value, index| try state.writeRegister(.context, 0x10f + @as(u32, @intCast(index)), @bitCast(value));
@@ -10771,9 +10782,13 @@ fn runIntegerColorProbe(allocator: std.mem.Allocator) !void {
         _ = try executor.execute(&.{ command(gpu.pm4.draw_index_auto, 2), 3, 0 });
         try renderer.flushPendingGuestWrites();
         const center = (32 * 64 + 32) * 4;
-        try std.testing.expectEqual(expected, std.mem.readInt(u32, guest.bytes[0x8000 + center ..][0..4], .little));
+        if (renderer.last_draw_error) |err| return err;
+        for (expected[0..case.words], 0..) |word, channel| {
+            const offset = 0x8000 + center * case.words + channel * 4;
+            try std.testing.expectEqual(word, std.mem.readInt(u32, guest.bytes[offset..][0..4], .little));
+        }
         try std.testing.expectEqual(@as(u32, 0xff00_00ff), std.mem.readInt(u32, guest.bytes[0x2000 + center ..][0..4], .little));
-    }
+    };
     std.debug.print("integer color exports passed: mixed float/integer MRTs, full 32-bit payloads and signed/unsigned packed halfwords\n", .{});
 }
 
@@ -16005,6 +16020,8 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
     if (args.len == 2 and std.mem.eql(u8, args[1], "--integer-colors")) {
+        // Both probes keep a renderer and guest memory on the stack.
+        try runNormalizedColorProbe(allocator);
         try runIntegerColorProbe(allocator);
         return;
     }

@@ -12,6 +12,9 @@ pub const Source = struct {
     device: vk.Device,
     cache: vk.PipelineCache,
     get_data: vk.PfnGetPipelineCacheData,
+    /// On MoltenVK, cache inserts invalidate the size used by the next
+    /// data read. Exclude inserts across both calls, never across disk I/O.
+    snapshot_lock: ?*std.Io.RwLock = null,
     generation: u64,
     maximum_bytes: usize,
     /// Large Windows snapshots use a data-file mapping instead of reserving
@@ -108,14 +111,35 @@ const Job = struct {
     }
 
     fn save(self: *Job) !void {
+        self.saveAttempt() catch |err| {
+            if (err != error.IncompleteCache) return err;
+            // Re-query once. VK_INCOMPLETE can return zero or a partial
+            // byte count, neither of which is a size for the next attempt.
+            try self.saveAttempt();
+        };
+    }
+
+    fn saveAttempt(self: *Job) !void {
         const source = self.source;
-        var data_size: usize = 0;
-        if (source.get_data(source.device, source.cache, &data_size, null) != vk.success) return error.CacheSizeQueryFailed;
-        if (data_size == 0) return;
-        if (data_size > source.maximum_bytes) return error.CacheSizeLimitExceeded;
         var threaded = std.Io.Threaded.init(std.heap.page_allocator, .{});
         defer threaded.deinit();
         const io = threaded.io();
+        var data_size: usize = 0;
+        var snapshot: ?[]u8 = null;
+        defer if (snapshot) |bytes| std.heap.page_allocator.free(bytes);
+        {
+            if (source.snapshot_lock) |lock| lock.lockUncancelable(io);
+            defer if (source.snapshot_lock) |lock| lock.unlock(io);
+            self.phase = .query;
+            if (source.get_data(source.device, source.cache, &data_size, null) != vk.success) return error.CacheSizeQueryFailed;
+            if (data_size == 0) return;
+            if (data_size > source.maximum_bytes) return error.CacheSizeLimitExceeded;
+            if (builtin.os.tag != .windows or data_size < source.mapped_file_threshold) {
+                self.phase = .allocate;
+                snapshot = try std.heap.page_allocator.alloc(u8, data_size);
+                try self.extract(snapshot.?, &data_size);
+            }
+        }
         // Keep the last complete cache if extraction or writing fails. Each
         // writer uses a separate temporary file, including concurrent processes.
         var path_buffer: [1024]u8 = undefined;
@@ -127,7 +151,10 @@ const Job = struct {
         defer source.directory.deleteFile(io, temporary) catch {};
         {
             defer file.close(io);
-            if (builtin.os.tag == .windows and data_size >= source.mapped_file_threshold) {
+            if (snapshot) |bytes| {
+                self.phase = .write;
+                try file.writePositionalAll(io, bytes[0..data_size], 0);
+            } else if (builtin.os.tag == .windows) {
                 self.phase = .resize;
                 try file.setLength(io, data_size);
                 {
@@ -142,21 +169,14 @@ const Job = struct {
                 // Windows requires the view to be unmapped before truncation.
                 self.phase = .resize;
                 try file.setLength(io, data_size);
-            } else {
-                self.phase = .allocate;
-                const bytes = try std.heap.page_allocator.alloc(u8, data_size);
-                defer std.heap.page_allocator.free(bytes);
-                try self.extract(bytes, &data_size);
-                self.phase = .write;
-                try file.writePositionalAll(io, bytes[0..data_size], 0);
-            }
+            } else unreachable;
         }
         self.phase = .replace;
         const stat = if (source.title_index != null) source.directory.statFile(io, temporary, .{}) catch null else null;
         try source.directory.rename(temporary, source.directory, source.path, io);
         self.saved = true;
         // A missing library indicator must never invalidate a usable cache.
-        if (stat) |snapshot| source.title_index.?.save(source.directory, io, snapshot) catch |err| {
+        if (stat) |file_stat| source.title_index.?.save(source.directory, io, file_stat) catch |err| {
             std.debug.print("[vulkan cache] title index write failed: {s}\n", .{@errorName(err)});
         };
         if (data_size > 256 * 1024 * 1024)
@@ -166,7 +186,11 @@ const Job = struct {
     fn extract(self: *Job, bytes: []u8, size: *usize) !void {
         self.phase = .extract;
         const source = self.source;
-        if (source.get_data(source.device, source.cache, size, bytes.ptr) != vk.success) return error.CacheExtractionFailed;
+        switch (source.get_data(source.device, source.cache, size, bytes.ptr)) {
+            vk.success => {},
+            vk.incomplete => return error.IncompleteCache,
+            else => return error.CacheExtractionFailed,
+        }
         if (size.* == 0 or size.* > bytes.len) return error.InvalidCacheSize;
     }
 };
@@ -205,6 +229,7 @@ const TestDriver = struct {
     reads: std.atomic.Value(u32) = .init(0),
     fail: bool = false,
     invalid_size: bool = false,
+    incomplete_reads: u32 = 0,
     payload: []const u8 = "complete snapshot",
 
     fn get(device: vk.Device, _: vk.PipelineCache, size: *usize, data: ?*anyopaque) callconv(vk.call) vk.Result {
@@ -212,7 +237,10 @@ const TestDriver = struct {
         self.entered.store(true, .release);
         while (!self.released.load(.acquire)) std.Thread.yield() catch {};
         if (data) |destination| {
-            _ = self.reads.fetchAdd(1, .monotonic);
+            if (self.reads.fetchAdd(1, .monotonic) < self.incomplete_reads) {
+                size.* = 0;
+                return vk.incomplete;
+            }
             if (self.fail) return vk.error_device_lost;
             if (self.invalid_size) {
                 size.* += 1;
@@ -227,6 +255,27 @@ const TestDriver = struct {
         return vk.success;
     }
 };
+
+test "pipeline snapshots retry VK_INCOMPLETE once and never publish partial data" {
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    var driver = TestDriver{ .released = .init(true), .incomplete_reads = 1 };
+    var saver = Saver{};
+    var source = Source{ .device = @ptrCast(&driver), .cache = 1, .get_data = TestDriver.get, .generation = 1, .maximum_bytes = 128, .directory = temporary.dir, .path = "cache.bin" };
+    saver.finish(source);
+    try std.testing.expectEqual(@as(u32, 2), driver.reads.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, 1), saver.persisted_generation);
+    driver.incomplete_reads = 4;
+    driver.payload = "new snapshot";
+    source.generation += 1;
+    saver.finish(source);
+    try std.testing.expectEqual(error.IncompleteCache, saver.last_failure.?);
+    try std.testing.expectEqual(@as(u32, 4), driver.reads.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, 1), saver.persisted_generation);
+    const bytes = try temporary.dir.readFileAlloc(std.testing.io, source.path, std.testing.allocator, .limited(128));
+    defer std.testing.allocator.free(bytes);
+    try std.testing.expectEqualStrings("complete snapshot", bytes);
+}
 
 test "only a committed cache replacement credits another title" {
     var temporary = std.testing.tmpDir(.{});
@@ -293,19 +342,24 @@ test "pipeline cache saving returns while extraction waits and retains sampled g
     var temporary = std.testing.tmpDir(.{});
     defer temporary.cleanup();
     var driver = TestDriver{};
+    var lock = std.Io.RwLock.init;
     var saver = Saver{};
     defer {
         driver.released.store(true, .release);
         saver.join();
     }
     var source = Source{ .device = @ptrCast(&driver), .cache = 1, .get_data = TestDriver.get, .generation = 1, .maximum_bytes = 128, .directory = temporary.dir, .path = "cache.bin" };
+    source.snapshot_lock = &lock;
     try std.testing.expect(saver.request(source));
     while (!driver.entered.load(.acquire)) std.Thread.yield() catch {};
+    try std.testing.expect(!lock.tryLockShared(std.testing.io));
     source.generation = 2;
     try std.testing.expect(!saver.request(source));
     try std.testing.expectEqual(@as(u64, 0), saver.persisted_generation);
     driver.released.store(true, .release);
     saver.join();
+    try std.testing.expect(lock.tryLockShared(std.testing.io));
+    lock.unlockShared(std.testing.io);
     try std.testing.expectEqual(@as(u64, 1), saver.persisted_generation);
     saver.finish(source);
     try std.testing.expectEqual(@as(u64, 2), saver.persisted_generation);

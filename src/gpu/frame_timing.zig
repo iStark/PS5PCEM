@@ -25,6 +25,13 @@ pub const Split = struct {
 /// Monotonic host nanoseconds, or zero where no counter is available. A zero
 /// return disables the split rather than reporting a nonsensical interval.
 pub fn timestampNs() u64 {
+    if (comptime builtin.os.tag == .macos) {
+        // Match std.Io.Clock.awake, including when a Mac resumes from sleep.
+        // The RELEASE_MEM fallback derives its 100 MHz clock from this value.
+        var now: std.c.timespec = undefined;
+        if (std.c.clock_gettime(.UPTIME_RAW, &now) != 0 or now.sec < 0) return 0;
+        return @as(u64, @intCast(now.sec)) * std.time.ns_per_s + @as(u64, @intCast(now.nsec));
+    }
     if (comptime builtin.os.tag == .linux) {
         var now: std.os.linux.timespec = undefined;
         if (std.os.linux.clock_gettime(.MONOTONIC, &now) != 0 or now.sec < 0) return 0;
@@ -72,6 +79,13 @@ pub fn take() Split {
         .submit_ns = @atomicRmw(u64, &submit_ns, .Xchg, 0, .monotonic),
         .submit_calls = @atomicRmw(u64, &submit_calls, .Xchg, 0, .monotonic),
     };
+}
+
+test "supported hosts provide a nonzero monotonic frame clock" {
+    if (builtin.os.tag != .windows and builtin.os.tag != .linux and builtin.os.tag != .macos) return error.SkipZigTest;
+    const start = timestampNs();
+    try std.testing.expect(start > 0);
+    try std.testing.expect(timestampNs() >= start);
 }
 
 test "submit accounting accumulates and resets" {

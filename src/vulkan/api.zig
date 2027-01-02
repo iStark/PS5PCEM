@@ -289,7 +289,9 @@ pub const physical_device_type_integrated_gpu: u32 = 1;
 pub const physical_device_type_discrete_gpu: u32 = 2;
 
 pub const descriptor_type_storage_buffer: u32 = 7;
+pub const descriptor_type_sampler: u32 = 0;
 pub const descriptor_type_combined_image_sampler: u32 = 1;
+pub const descriptor_type_sampled_image: u32 = 2;
 pub const descriptor_type_storage_image: u32 = 3;
 pub const descriptor_type_input_attachment: u32 = 10;
 /// Subpass and pipeline flags from VK_EXT_rasterization_order_attachment_access.

@@ -195,6 +195,7 @@ fn sampledImageDimensionIndex(dimension: SampledImageDimension) usize {
 pub const sampled_image_uint_2d_descriptor_binding: u32 = packed_unorm_feedback_descriptor_binding + 1;
 pub const sampled_image_sint_2d_descriptor_binding: u32 = packed_unorm_feedback_descriptor_binding + 2;
 pub const sampled_image_bank_count: u32 = 7;
+pub const sampler_descriptor_binding: u32 = sampled_image_sint_2d_descriptor_binding + 1;
 
 fn sampledImageBankIndex(binding: SampledImageBinding) usize {
     if (binding.multi_texel_format) |format| switch (storageImageValueType(format)) {
@@ -534,6 +535,9 @@ pub const Options = struct {
     /// Use raster-quad operations for constant-source DPP quad broadcasts.
     /// The caller must support subgroup Quad operations in the fragment stage.
     fragment_quad_broadcasts: bool = false,
+    /// Put device-scope AcquireRelease semantics on integer buffer RMWs
+    /// when the host shader compiler cannot lower a separate memory fence.
+    buffer_atomic_acq_rel: bool = false,
     /// Exposes the persistent 64 KiB Global Data Share as a storage buffer.
     gds_storage: bool = false,
     /// POS/PARAM values encoded in a terminal NGG LDS record. When present,
@@ -589,6 +593,8 @@ pub const Options = struct {
     descriptor_array_length: u32 = 64,
     /// Sampled material tables can be much larger than the storage-buffer bank.
     sampled_image_array_length: ?u32 = null,
+    /// All typed image banks use a single sampler array at matching indices.
+    separate_samplers: bool = false,
     /// Exclusive PC ending a straight scalar prolog evaluated against the
     /// captured dispatch state and checked guest memory.
     specialized_scalar_prefix_end: u32 = 0,
@@ -925,6 +931,14 @@ fn remapColorExportComponents(components: [4]u32, mapping: u8) [4]u32 {
     return result;
 }
 
+fn dppNeedsLane(op: operand.Operand) bool {
+    if (!op.dpp) return false;
+    // Packed selectors [0, 1, ...] read the current invocation. Avoid even
+    // declaring a subgroup input for these moves (unavailable in Metal VS).
+    if (op.dpp8) return op.dpp8_selectors != 0xfa_c6_88;
+    return op.dpp_ctrl != 0xe4 or op.dpp_row_mask != 0xf or op.dpp_bank_mask != 0xf;
+}
+
 fn constantWaveLane(op: operand.Operand) ?u32 {
     if (op.negate or op.absolute or op.dpp) return null;
     return switch (op.kind) {
@@ -1198,6 +1212,9 @@ const Builder = struct {
     vector2_bits_type: u32 = 0,
     sampled_image_image_types: [6]u32 = @splat(0),
     sampled_image_types: [6]u32 = @splat(0),
+    sampler_array: u32 = 0,
+    sampler_type: u32 = 0,
+    sampler_pointer_type: u32 = 0,
     sampled_image_arrays: [6]u32 = @splat(0),
     sampled_image_pointer_types: [6]u32 = @splat(0),
     sampled_image_comparison_image_type: u32 = 0,
@@ -1243,6 +1260,7 @@ const Builder = struct {
     uses_group_shuffle: bool = false,
     uses_group_quad: bool = false,
     fragment_quad_broadcasts: bool,
+    buffer_atomic_acq_rel: bool,
     uses_group_arithmetic: bool = false,
     lane_mask_scan_pcs: []const u32 = &.{},
     fragment_min_pcs: []const @import("fragment_min.zig").Reduction = &.{},
@@ -1336,6 +1354,7 @@ const Builder = struct {
             .fragment_extent = options.fragment_extent,
             .fragment_inputs = options.fragment_inputs,
             .fragment_quad_broadcasts = options.fragment_quad_broadcasts,
+            .buffer_atomic_acq_rel = options.buffer_atomic_acq_rel,
             .fragment_per_vertex_mask = options.fragment_per_vertex_mask,
             .fragment_custom_interpolation_mask = options.fragment_custom_interpolation_mask,
             .fragment_default_values = options.fragment_default_values,
@@ -1801,6 +1820,20 @@ const Builder = struct {
                 try self.emit(&self.declarations, 23, &.{ self.vector4_type, self.float_type, 4 }); // OpTypeVector
             }
             const descriptor_count = try self.constant(.bits32, sampled_array_length);
+            if (options.separate_samplers) {
+                self.sampler_type = self.id();
+                self.sampler_pointer_type = self.id();
+                self.sampler_array = self.id();
+                const array_type = self.id();
+                const array_pointer = self.id();
+                try self.emit(&self.annotations, 71, &.{ self.sampler_array, 34, 0 });
+                try self.emit(&self.annotations, 71, &.{ self.sampler_array, 33, sampler_descriptor_binding });
+                try self.emit(&self.declarations, 26, &.{self.sampler_type}); // OpTypeSampler
+                try self.emit(&self.declarations, 28, &.{ array_type, self.sampler_type, descriptor_count });
+                try self.emit(&self.declarations, 32, &.{ array_pointer, 0, array_type });
+                try self.emit(&self.declarations, 32, &.{ self.sampler_pointer_type, 0, self.sampler_type });
+                try self.emit(&self.declarations, 59, &.{ array_pointer, self.sampler_array, 0 });
+            }
             for (sampled_dimensions, 0..) |present, dimension_index| {
                 if (!present) continue;
                 const dimensions: u32 = if (dimension_index == 0 or dimension_index >= 4) 2 else 3;
@@ -1850,9 +1883,10 @@ const Builder = struct {
                     0,
                 });
                 try self.emit(&self.declarations, 27, &.{ self.sampled_image_types[dimension_index], image_type });
-                try self.emit(&self.declarations, 28, &.{ descriptor_array, self.sampled_image_types[dimension_index], descriptor_count });
+                const element = if (options.separate_samplers) image_type else self.sampled_image_types[dimension_index];
+                try self.emit(&self.declarations, 28, &.{ descriptor_array, element, descriptor_count });
                 try self.emit(&self.declarations, 32, &.{ array_pointer, 0, descriptor_array }); // ptr UniformConstant
-                try self.emit(&self.declarations, 32, &.{ self.sampled_image_pointer_types[dimension_index], 0, self.sampled_image_types[dimension_index] });
+                try self.emit(&self.declarations, 32, &.{ self.sampled_image_pointer_types[dimension_index], 0, element });
                 try self.emit(&self.declarations, 59, &.{ array_pointer, self.sampled_image_arrays[dimension_index], 0 }); // OpVariable
             }
             if (comparison_2d) {
@@ -1880,9 +1914,10 @@ const Builder = struct {
                     0, // unknown format
                 });
                 try self.emit(&self.declarations, 27, &.{ self.sampled_image_comparison_type, image_type });
-                try self.emit(&self.declarations, 28, &.{ descriptor_array, self.sampled_image_comparison_type, descriptor_count });
+                const element = if (options.separate_samplers) image_type else self.sampled_image_comparison_type;
+                try self.emit(&self.declarations, 28, &.{ descriptor_array, element, descriptor_count });
                 try self.emit(&self.declarations, 32, &.{ array_pointer, 0, descriptor_array }); // ptr UniformConstant
-                try self.emit(&self.declarations, 32, &.{ self.sampled_image_comparison_pointer_type, 0, self.sampled_image_comparison_type });
+                try self.emit(&self.declarations, 32, &.{ self.sampled_image_comparison_pointer_type, 0, element });
                 try self.emit(&self.declarations, 59, &.{ array_pointer, self.sampled_image_comparison_array, 0 }); // OpVariable
             }
         }
@@ -2196,17 +2231,17 @@ const Builder = struct {
 
     fn source(self: *Builder, op: operand.Operand, expected: ValueType) Error!u32 {
         var raw = try self.rawSource(op);
-        if (op.dpp) {
+        if (op.dpp and !op.dpp_fetch_inactive) {
+            if (try self.laneEnabled()) |enabled| {
+                const active = self.id();
+                try self.emit(&self.body, 169, &.{ self.bits_type, active, enabled, raw, try self.constant(.bits32, 0) });
+                raw = active;
+            }
+        }
+        if (dppNeedsLane(op)) {
             const scope = try self.constant(.bits32, 3); // Subgroup scope
             const host_lane = try self.subgroupLocalInvocationId();
             const column = try self.andBits(host_lane, 15);
-            if (!op.dpp_fetch_inactive) {
-                if (try self.laneEnabled()) |enabled| {
-                    const active = self.id();
-                    try self.emit(&self.body, 169, &.{ self.bits_type, active, enabled, raw, try self.constant(.bits32, 0) });
-                    raw = active;
-                }
-            }
             var in_bounds: ?u32 = null;
             if (!op.dpp8 and (op.dpp_row_mask != 15 or op.dpp_bank_mask != 15)) {
                 const guest_lane = try self.currentLaneId();
@@ -3400,9 +3435,23 @@ const Builder = struct {
     }
 
     fn unpackF16Pair(self: *Builder, bits: u32) Error![2]u32 {
+        return self.unpackColorPair(bits, .float16);
+    }
+
+    fn unpackColorPair(self: *Builder, bits: u32, format: PackedColorExport) Error![2]u32 {
+        // Metal's unpack_snorm2x16_to_float can round 0x7fff below +1
+        // on Radeon. Use the same signed normalization as buffer loads.
+        if (format == .snorm16) {
+            const high = try self.shiftRightBits(bits, 16);
+            return .{
+                try self.snormToFloat(try self.signExtendBits(bits, 16), 32767),
+                try self.snormToFloat(try self.signExtendBits(high, 16), 32767),
+            };
+        }
         const vector_type = try self.ensureFloatVec2();
         const pair = self.id();
-        try self.emit(&self.body, 12, &.{ vector_type, pair, self.ensureGlslStd450(), 62, bits });
+        const unpack: u32 = if (format == .unorm16) 61 else 62; // UnpackUnorm2x16 / UnpackHalf2x16
+        try self.emit(&self.body, 12, &.{ vector_type, pair, self.ensureGlslStd450(), unpack, bits });
         const lo = self.id();
         const hi = self.id();
         try self.emit(&self.body, 81, &.{ self.float_type, lo, pair, 0 });
@@ -4599,18 +4648,10 @@ const Builder = struct {
         if (inst.src2.kind == .sgpr) {
             if (self.sampledImageBinding(inst.src1.reg, inst.src2.reg, inst.pc)) |binding| {
                 const sampled_array = sampledImageArray(self, binding);
-                const sampled_type = sampledImageType(self, binding);
                 const image_type = sampledImageImageType(self, binding);
                 if (sampled_array != 0 and image_type != 0) {
-                    const pointer = self.id();
-                    try self.emit(&self.body, 65, &.{
-                        sampledImagePointerType(self, binding),
-                        pointer,
-                        sampled_array,
-                        try self.constant(.bits32, binding.descriptor_index),
-                    });
-                    const sampled = self.id();
-                    try self.emit(&self.body, 61, &.{ sampled_type, sampled, pointer });
+                    const slot = try self.constant(.bits32, binding.descriptor_index);
+                    const sampled = try self.loadSampledSlot(binding, slot, false);
                     const image = self.id();
                     try self.emit(&self.body, 100, &.{ image_type, image, sampled });
                     const size_type: u32 = if (binding.dimension == .two_d)
@@ -4755,8 +4796,6 @@ const Builder = struct {
         const binding = self.sampledImageBinding(inst.src1.reg, inst.src2.reg, inst.pc) orelse {
             return Error.InvalidStorageBinding;
         };
-        const sampled_array = sampledImageArray(self, binding);
-        const sampled_type = sampledImageType(self, binding);
         const x = try self.source(try imageAddressOperand(inst, 0), .float32);
         const y = try self.source(try imageAddressOperand(inst, 1), .float32);
         var coordinates = self.id();
@@ -4784,15 +4823,7 @@ const Builder = struct {
                 try self.emit(&self.body, 80, &.{ self.vector3_type, coordinates, x, y, z });
             }
         }
-        const pointer = self.id();
-        try self.emit(&self.body, 65, &.{
-            sampledImagePointerType(self, binding),
-            pointer,
-            sampled_array,
-            try self.constant(.bits32, binding.descriptor_index),
-        });
-        const sampled = self.id();
-        try self.emit(&self.body, 61, &.{ sampled_type, sampled, pointer });
+        const sampled = try self.loadSampledSlot(binding, try self.constant(.bits32, binding.descriptor_index), false);
         const lod = self.id();
         try self.emit(&self.body, 105, &.{ try self.ensureFloatVec2(), lod, sampled, coordinates }); // OpImageQueryLod
         var destination_index: u32 = 0;
@@ -6036,39 +6067,10 @@ const Builder = struct {
         const x: u32, const y: u32, const z: u32, const w: u32 = if (inst.export_compressed) blk: {
             const xy_bits = try self.source(inst.src0, .bits32);
             const zw_bits = try self.source(inst.src1, .bits32);
-            const vector_type = try self.ensureFloatVec2();
-            // SPI_SHADER_COL_FORMAT describes the export payload independently
-            // of the attachment's storage format. Normalized 16-bit channels
-            // are integers, even when the destination is a floating output.
-            const unpack: u32 = if (self.stage == .fragment) switch (self.packed_color_exports[inst.export_target]) {
-                .float16 => 62, // UnpackHalf2x16
-                .unorm16 => 61, // UnpackUnorm2x16
-                .snorm16 => 60, // UnpackSnorm2x16
-            } else 62;
-            const xy = self.id();
-            try self.emit(&self.body, 12, &.{
-                vector_type,
-                xy,
-                self.ensureGlslStd450(),
-                unpack,
-                xy_bits,
-            });
-            const zw = self.id();
-            try self.emit(&self.body, 12, &.{
-                vector_type,
-                zw,
-                self.ensureGlslStd450(),
-                unpack,
-                zw_bits,
-            });
-            const cx = self.id();
-            try self.emit(&self.body, 81, &.{ self.float_type, cx, xy, 0 }); // OpCompositeExtract
-            const cy = self.id();
-            try self.emit(&self.body, 81, &.{ self.float_type, cy, xy, 1 });
-            const cz = self.id();
-            try self.emit(&self.body, 81, &.{ self.float_type, cz, zw, 0 });
-            const cw = self.id();
-            try self.emit(&self.body, 81, &.{ self.float_type, cw, zw, 1 });
+            // SPI_SHADER_COL_FORMAT describes the payload independently of the attachment.
+            const format = if (self.stage == .fragment) self.packed_color_exports[inst.export_target] else .float16;
+            const cx, const cy = try self.unpackColorPair(xy_bits, format);
+            const cz, const cw = try self.unpackColorPair(zw_bits, format);
             break :blk .{
                 if (inst.export_enable & 1 != 0) cx else zero,
                 if (inst.export_enable & 2 != 0) cy else zero,
@@ -6720,12 +6722,30 @@ const Builder = struct {
             }
             try self.emit(&self.annotations, 71, &.{ slot, 5300 }); // NonUniform
         }
+        return self.loadSampledSlot(binding, slot, binding.candidate_words != null);
+    }
+
+    fn loadSampledSlot(self: *Builder, binding: SampledImageBinding, slot: u32, non_uniform: bool) Error!u32 {
         const pointer = self.id();
         try self.emit(&self.body, 65, &.{ sampledImagePointerType(self, binding), pointer, sampledImageArray(self, binding), slot });
-        const sampled = self.id();
-        try self.emit(&self.body, 61, &.{ sampledImageType(self, binding), sampled, pointer });
-        if (binding.candidate_words != null) {
+        const element = self.id();
+        const sampled_type = sampledImageType(self, binding);
+        const element_type = if (self.sampler_array == 0) sampled_type else sampledImageImageType(self, binding);
+        try self.emit(&self.body, 61, &.{ element_type, element, pointer });
+        if (non_uniform) {
             try self.emit(&self.annotations, 71, &.{ pointer, 5300 });
+            try self.emit(&self.annotations, 71, &.{ element, 5300 });
+        }
+        if (self.sampler_array == 0) return element;
+        const sampler_pointer = self.id();
+        const sampler = self.id();
+        const sampled = self.id();
+        try self.emit(&self.body, 65, &.{ self.sampler_pointer_type, sampler_pointer, self.sampler_array, slot });
+        try self.emit(&self.body, 61, &.{ self.sampler_type, sampler, sampler_pointer });
+        try self.emit(&self.body, 86, &.{ sampled_type, sampled, element, sampler }); // OpSampledImage
+        if (non_uniform) {
+            try self.emit(&self.annotations, 71, &.{ sampler_pointer, 5300 });
+            try self.emit(&self.annotations, 71, &.{ sampler, 5300 });
             try self.emit(&self.annotations, 71, &.{ sampled, 5300 });
         }
         return sampled;
@@ -7906,7 +7926,7 @@ const Builder = struct {
         const sampled = try self.loadSampledImage(binding, inst);
         const x = try self.source(try imageAddressOperand(inst, 0), .float32);
         const y = if (inst.image_dimension == .dim_2d) try self.source(try imageAddressOperand(inst, 1), .float32) else try self.constant(.float32, 0);
-        if (!inst.image_packed) {
+        if (!inst.image_packed and self.sampler_array == 0) {
             // ConstOffsets gathers from the same lower-left footprint texel,
             // unlike a normal 2x2 gather. Native sampling retains address modes.
             self.uses_image_gather_extended = true;
@@ -7935,7 +7955,7 @@ const Builder = struct {
         const texel_bits: u32 = @as(u32, info.component_bits) * info.components;
         // Measured packed gather returns zero words for texels wider than 32
         // bits; it does not truncate each wide texel or read a larger stream.
-        if (texel_bits <= 32) {
+        if (!inst.image_packed or texel_bits <= 32) {
             self.uses_image_query = true;
             const image = self.id();
             try self.emit(&self.body, 100, &.{ sampledImageImageType(self, binding), image, sampled });
@@ -7950,9 +7970,29 @@ const Builder = struct {
                 extents[axis] = self.id();
                 try self.emit(&self.body, 112, &.{ self.float_type, extents[axis], extent });
                 var scaled = try self.bvhBinary(133, self.float_type, coordinate, extents[axis]);
-                if (axis == 0) scaled = try self.bvhBinary(131, self.float_type, scaled, try self.constant(.float32, @bitCast(@as(f32, 0.5))));
+                if (axis == 0 or !inst.image_packed) scaled = try self.bvhBinary(131, self.float_type, scaled, try self.constant(.float32, @bitCast(@as(f32, 0.5))));
                 floors[axis] = try self.glslFloatUnaryValue(8, scaled);
                 limits[axis] = try self.resinfoBinary(130, extent, try self.constant(.bits32, 1));
+            }
+            if (!inst.image_packed) {
+                // MoltenVK cannot expand ConstOffsets on OpSampledImage.
+                // Use the point sampler at the four texel centers so the
+                // sampler still applies wrap/clamp to each individual tap.
+                const lod = try self.constant(.float32, 0);
+                const row = try self.bvhBinary(129, self.float_type, floors[1], try self.constant(.float32, @bitCast(@as(f32, 0.5))));
+                const v = try self.bvhBinary(136, self.float_type, row, extents[1]);
+                for ([_]f32{ -0.5, 0.5, 1.5, 2.5 }, 0..) |dx, index| {
+                    const column = try self.bvhBinary(129, self.float_type, floors[0], try self.constant(.float32, @bitCast(dx)));
+                    const u = try self.bvhBinary(136, self.float_type, column, extents[0]);
+                    const coords = self.id();
+                    try self.emit(&self.body, 80, &.{ try self.ensureFloatVec2(), coords, u, v });
+                    const texel = self.id();
+                    try self.emit(&self.body, 88, &.{ vector_type, texel, sampled, coords, 2, lod });
+                    const value = self.id();
+                    try self.emit(&self.body, 81, &.{ self.typeId(info.value_type), value, texel, @ctz(inst.data_mask) });
+                    try self.destination(try consecutiveRegister(inst.dst, @intCast(index)), .{ .id = value, .value_type = info.value_type });
+                }
+                return;
             }
             const row_inside = try self.bvhBinary(184, self.bool_type, floors[1], extents[1]);
             // Clamp in float before integer conversion: finite coordinates far
@@ -11126,21 +11166,22 @@ const Builder = struct {
         // keep the access chain valid, never to redirect an atomic there.
         const guard = try self.beginBufferAtomic(access);
         const result = self.id();
+        const acquire_release = 0x48; // AcquireRelease | UniformMemory
         try self.emit(&self.body, opcode, &.{
             self.bits_type,
             result,
             access.pointer,
             try self.constant(.bits32, 1), // ScopeDevice
-            try self.constant(.bits32, 0), // MemorySemanticsNone
+            try self.constant(.bits32, if (self.buffer_atomic_acq_rel) acquire_release else 0),
             value,
         });
         const previous = try self.endBufferAtomic(guard, result, guard.taken);
         if (inst.globally_coherent) {
             try self.destination(inst.dst, .{ .id = previous, .value_type = .bits32 });
         }
-        try self.emit(&self.body, 225, &.{
+        if (!self.buffer_atomic_acq_rel) try self.emit(&self.body, 225, &.{
             try self.constant(.bits32, 1),
-            try self.constant(.bits32, 0x48), // AcquireRelease | UniformMemory
+            try self.constant(.bits32, acquire_release),
         }); // OpMemoryBarrier
     }
 
@@ -11277,6 +11318,11 @@ const Builder = struct {
         return result;
     }
 
+    fn snormToFloat(self: *Builder, signed_bits: u32, signed_max: u32) Error!u32 {
+        const normalized = try self.divideFloat(try self.signedBitsToFloat(signed_bits), @floatFromInt(signed_max));
+        return self.glslBinaryValue(40, .float32, normalized, try self.constant(.float32, @bitCast(@as(f32, -1.0)))); // FMax
+    }
+
     fn convertFormattedBufferComponent(
         self: *Builder,
         raw: u32,
@@ -11297,17 +11343,7 @@ const Builder = struct {
                 break :blk try self.convert(.{ .id = value, .value_type = .float32 }, .bits32);
             },
             1 => blk: { // SNORM
-                const signed_max: u32 = unsigned_max >> 1;
-                const normalized = try self.divideFloat(
-                    try self.signedBitsToFloat(signed_bits),
-                    @floatFromInt(signed_max),
-                );
-                const clamped = try self.glslBinaryValue(
-                    40,
-                    .float32,
-                    normalized,
-                    try self.constant(.float32, @bitCast(@as(f32, -1.0))),
-                ); // FMax
+                const clamped = try self.snormToFloat(signed_bits, unsigned_max >> 1);
                 break :blk try self.convert(.{ .id = clamped, .value_type = .float32 }, .bits32);
             },
             2 => blk: { // USCALED
@@ -13767,6 +13803,7 @@ fn assemble(allocator: std.mem.Allocator, builder: *Builder, options: Options) E
     if (builder.scalar_buffer != 0) try entry_point.append(allocator, builder.scalar_buffer);
     if (builder.gds_memory != 0) try entry_point.append(allocator, builder.gds_memory);
     if (builder.dispatcher_status != 0) try entry_point.append(allocator, builder.dispatcher_status);
+    if (builder.sampler_array != 0) try entry_point.append(allocator, builder.sampler_array);
     for (builder.sampled_image_arrays) |sampled_image_array| {
         if (sampled_image_array != 0) try entry_point.append(allocator, sampled_image_array);
     }
@@ -13970,6 +14007,7 @@ fn translateInstructions(
         // that restored mask still needs the invocation's lane identity.
         const sources = candidate.sources();
         for (sources.slice()) |source_op| {
+            if (dppNeedsLane(source_op)) effective.uses_lane_identity = true;
             if (effective.stage == .compute and (source_op.kind == .exec_lo or source_op.kind == .exec_hi))
                 effective.uses_lane_identity = true;
         }
@@ -13978,8 +14016,7 @@ fn translateInstructions(
             candidate.opcode == .v_mbcnt_lo_u32_b32 or candidate.opcode == .v_mbcnt_hi_u32_b32 or
             candidate.opcode == .ds_swizzle_b32 or
             candidate.opcode == .ds_permute_b32 or
-            candidate.opcode == .ds_bpermute_b32 or
-            candidate.src0.dpp or candidate.src1.dpp or candidate.src2.dpp)
+            candidate.opcode == .ds_bpermute_b32)
         {
             effective.uses_lane_identity = true;
         }
@@ -15801,7 +15838,7 @@ test "fragment M0 setup from an unavailable hardware SGPR is a no-op" {
     try std.testing.expect(containsOpcode(module.words, 253)); // OpReturn
 }
 
-test "fragment image sample lowers through a combined descriptor array" {
+test "fragment image samples support combined descriptors and a separate sampler array" {
     const decoder = @import("decoder.zig");
     const code = [_]u32{
         (@as(u32, 0x3f) << 25) | (@as(u32, 0) << 17) | (@as(u32, 0x01) << 9) | 255,
@@ -15831,6 +15868,18 @@ test "fragment image sample lowers through a combined descriptor array" {
     try std.testing.expect(containsOpcode(module.words, 27)); // OpTypeSampledImage
     try std.testing.expect(containsOpcode(module.words, 87)); // OpImageSampleImplicitLod
     try std.testing.expectEqual(@as(usize, 4), countOpcode(module.words, 81)); // RGBA extracts
+    try std.testing.expect(!containsOpcode(module.words, 26));
+
+    var split = try translate(std.testing.allocator, &program, .{
+        .stage = .fragment,
+        .sampled_images = &images,
+        .separate_samplers = true,
+    });
+    defer split.deinit(std.testing.allocator);
+    try std.testing.expect(containsDecoration(split.words, 33, sampler_descriptor_binding));
+    try std.testing.expectEqual(@as(usize, 1), countOpcode(split.words, 26)); // OpTypeSampler
+    try std.testing.expectEqual(@as(usize, 1), countOpcode(split.words, 86)); // OpSampledImage
+    try std.testing.expect(containsOpcode(split.words, 87));
 }
 
 test "fragment image sample supports a three-dimensional descriptor" {
@@ -16412,6 +16461,15 @@ test "MIMG horizontal gather uses native offsets or raw packed fetches in every 
                 defer module.deinit(std.testing.allocator);
                 try std.testing.expectEqual(@as(usize, if (id == 0x61) 1 else 0), countOpcode(module.words, 96));
                 try std.testing.expectEqual(@as(usize, if (id == 0x62) 4 else 0), countOpcode(module.words, 95));
+
+                var split = try translate(std.testing.allocator, &program, .{
+                    .stage = stage,
+                    .separate_samplers = true,
+                    .sampled_images = &.{.{ .resource_sgpr = 0, .sampler_sgpr = 0, .descriptor_index = 0, .multi_texel_format = format }},
+                });
+                defer split.deinit(std.testing.allocator);
+                try std.testing.expectEqual(@as(usize, 0), countOpcode(split.words, 96));
+                try std.testing.expectEqual(@as(usize, 4), countOpcode(split.words, if (id == 0x61) 88 else 95));
             }
         }
     }
@@ -17210,6 +17268,26 @@ test "MUBUF atomics and add_tid lower to explicit SPIR-V operations" {
     }
     try std.testing.expect(containsOpcode(module.words, 225)); // OpMemoryBarrier
     try std.testing.expect(containsOpcode(module.words, 132)); // lane * descriptor stride
+
+    var rmw = try translate(std.testing.allocator, &program, .{
+        .stage = .compute,
+        .local_size = .{ 4, 1, 1 },
+        .storage_buffers = &storage,
+        .buffer_atomic_acq_rel = true,
+    });
+    defer rmw.deinit(std.testing.allocator);
+    try std.testing.expect(!containsOpcode(rmw.words, 225));
+    const semantics = firstInstructionOperand(rmw.words, 229, 4).?;
+    var index: usize = 5;
+    while (index < rmw.words.len) : (index += rmw.words[index] >> 16) {
+        if (@as(u16, @truncate(rmw.words[index])) == 43 and rmw.words[index + 2] == semantics) {
+            try std.testing.expectEqual(@as(u32, 0x48), rmw.words[index + 3]);
+            break;
+        }
+    } else return error.MissingAtomicSemantics;
+    inline for (234..243) |opcode| {
+        try std.testing.expectEqual(semantics, firstInstructionOperand(rmw.words, opcode, 4).?);
+    }
 }
 
 test "MUBUF glc controls atomic return-value writeback" {
@@ -18701,6 +18779,32 @@ test "1D image sample uses a height-1 2D descriptor" {
     defer module.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(u32, 1), firstInstructionOperand(module.words, 25, 2)); // Dim2D
     try std.testing.expect(containsOpcode(module.words, 87)); // OpImageSampleImplicitLod
+}
+
+test "identity DPP and DPP8 need no subgroup input unless writes are masked" {
+    const identity = operand.Operand{ .kind = .vgpr, .reg = 0, .dpp = true, .dpp_ctrl = 0xe4 };
+    var row_masked = identity;
+    row_masked.dpp_row_mask = 0x7;
+    var bank_masked = identity;
+    bank_masked.dpp_bank_mask = 0x3;
+    const identity8 = operand.Operand{ .kind = .vgpr, .reg = 0, .dpp = true, .dpp8 = true, .dpp8_selectors = 0xfa_c6_88 };
+    for ([_]Stage{ .vertex, .fragment, .compute }) |stage| {
+        for ([_]operand.Operand{ identity, identity8, row_masked, bank_masked }) |src| {
+            var program = instruction.Program{ .code = &.{}, .instructions = .empty };
+            defer program.deinit(std.testing.allocator);
+            try program.instructions.appendSlice(std.testing.allocator, &.{
+                .{ .pc = 0, .opcode = .v_mov_b32, .dst = .{ .kind = .vgpr, .reg = 1 }, .src0 = src, .src_count = 1 },
+                .{ .pc = 8, .opcode = .s_endpgm },
+            });
+            var module = try translate(std.testing.allocator, &program, .{ .stage = stage });
+            defer module.deinit(std.testing.allocator);
+            const masked = src.dpp_row_mask != 0xf or src.dpp_bank_mask != 0xf;
+            try std.testing.expectEqual(masked, containsDecoration(module.words, 11, 41)); // SubgroupLocalInvocationId
+            try std.testing.expectEqual(masked, containsOpcode(module.words, 345)); // OpGroupNonUniformShuffle
+            try std.testing.expectEqual(masked, containsOpcodeWithFirstOperand(module.words, 17, 65));
+            if (masked) try std.testing.expect(containsOpcode(module.words, 169)); // OpSelect
+        }
+    }
 }
 
 test "DPP quad_perm shuffles from the selected lane of the quad" {

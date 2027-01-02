@@ -5,6 +5,8 @@
 //! attribution for the shared blob if it is removed or replaced.
 const std = @import("std");
 const Dir = std.Io.Dir;
+// SPIR-V compiled for combined samplers is incompatible with the Metal layout.
+pub const device_suffix = if (@import("builtin").os.tag == .macos) "-separate-samplers" else "";
 pub const driver_path = "vulkan_pipeline_cache.bin";
 const index_path = "vulkan_pipeline_titles.bin";
 pub const maximum_module_bytes = 16 * 1024 * 1024;
@@ -93,7 +95,7 @@ pub fn hasCompute(dir: Dir, io: std.Io, id: []const u8) bool {
     defer root.close(io);
     var devices = root.iterate();
     while (devices.next(io) catch null) |device| {
-        if (device.kind != .directory or device.name.len != 50 or device.name[8] != '-' or device.name[17] != '-') continue;
+        if (device.kind != .directory or device.name.len != 50 + device_suffix.len or !std.mem.endsWith(u8, device.name, device_suffix) or device.name[8] != '-' or device.name[17] != '-') continue;
         var catalog = root.openDir(io, device.name, .{ .iterate = true }) catch continue;
         defer catalog.close(io);
         var entries = catalog.iterate();
@@ -132,7 +134,7 @@ test "library credits a title only for the matching driver snapshot or a compute
     try std.testing.expect(Index.load(dir, io, stat).contains("PPSA08833"));
     try dir.writeFile(io, .{ .sub_path = driver_path, .data = "y" ** 80 });
     try std.testing.expect(!Index.load(dir, io, try dir.statFile(io, driver_path, .{})).contains("PPSA08832"));
-    const folder = "out/shader-cache/PPSA08832/compute-v1/000010de-00002482-603091e4ca7c7d15ef670dc3bf805afd";
+    const folder = "out/shader-cache/PPSA08832/compute-v1/000010de-00002482-603091e4ca7c7d15ef670dc3bf805afd" ++ device_suffix;
     try dir.createDirPath(io, folder);
     try dir.writeFile(io, .{ .sub_path = raiden_path, .data = "x" ** 64 });
     try std.testing.expect(!hasPrivateDriver(dir, io, "PPSA08832"));

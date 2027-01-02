@@ -55,9 +55,26 @@ Run these checks without a game on a Metal-capable Mac.
 ```sh
 zig build vulkan-smoke -- --basic       # Compute, readback and a textured triangle
 zig build vulkan-smoke -- --copy-data   # Translated shaders with multiple buffers
+zig build vulkan-smoke -- --integer-colors  # Mixed color outputs and channel masks
+zig build vulkan-smoke -- --indexed-images  # Dynamic selection across texture views
+zig build vulkan-smoke -- --pipeline-cache  # Background saves during compilation
 zig build vulkan-smoke -- --fragment-coverage
-PS5_VULKAN_PREFER_INTEGRATED=1 zig build vulkan-smoke -- --basic
+zig build vulkan-smoke                  # Full run including atomics and frame sync
 ```
+
+On dual-GPU Macs, run `MVK_CONFIG_FORCE_LOW_POWER_GPU=1 zig build vulkan-smoke`
+to check the integrated GPU across the full run. Check the GPU name in the
+report. The probe writes its driver cache in the working directory. Use
+separate directories to keep each GPU's cache when comparing cold and warm runs.
+
+On macOS the renderer shares a sampler array across seven image types. The
+number of usable slots depends on the device limits. The compute shader
+cache uses a separate directory for this layout. The first launch after
+upgrading may take longer while the renderer compiles shaders.
+
+The runner uses the macOS uptime clock for guest `RELEASE_MEM` timestamps
+at 100 MHz. These timestamps measure host time at completion. They do not
+provide calibrated GPU execution times.
 
 The probe builds for the selected host architecture. On Apple Silicon the
 bundled x86-64 runner uses the Intel slice of MoltenVK through Rosetta.

@@ -199,7 +199,7 @@ const log_verbose_gpu = false;
 const presentation_acquire_timeout_ns: u64 = 50 * std.time.ns_per_ms;
 
 fn hostTimestampNs() u64 {
-    if (comptime builtin.os.tag != .windows) return 0;
+    if (comptime builtin.os.tag != .windows and builtin.os.tag != .macos) return 0;
     return gpu.frame_timing.timestampNs();
 }
 
@@ -487,6 +487,12 @@ pub const DeviceInfo = struct {
     subgroup_size: u32 = 0,
     fragment_subgroup_arithmetic: bool = false,
     fragment_subgroup_quad: bool = false,
+
+    fn needsAtomicRmwOrdering(self: *const DeviceInfo) bool {
+        // Intel's Metal compiler rejects the atomic_thread_fence emitted
+        // by MoltenVK for OpMemoryBarrier, even at threadgroup scope.
+        return builtin.os.tag == .macos and self.vendor_id == 0x8086;
+    }
 
     pub fn name(self: *const DeviceInfo) []const u8 {
         return self.name_bytes[0..self.name_length];
@@ -1369,6 +1375,11 @@ test "direct buffer plans use instruction-local descriptors without reordering m
     try std.testing.expectEqual(@as(u64, 0), storageOccupancyMask(&resources.writable));
 }
 
+// A physical slot always names one image and its sampler. Metal has a
+// smaller sampler budget, so share one sampler bank across all image types.
+const separate_samplers = builtin.os.tag == .macos;
+const sampled_descriptor_type = if (separate_samplers) vk.descriptor_type_sampled_image else vk.descriptor_type_combined_image_sampler;
+const writes_per_sample = if (separate_samplers) 2 else 1;
 const maximum_storage_images = rdna2.spirv.maximum_storage_images;
 const dynamic_scalar_descriptor_binding = 2 + maximum_storage_images;
 const sampled_image_3d_descriptor_binding = dynamic_scalar_descriptor_binding + 1;
@@ -1876,6 +1887,7 @@ fn pipelineCacheSaveSource(self: *Renderer) pipeline_cache_save.Source {
     return .{
         .device = self.device,
         .cache = self.driver_pipeline_cache,
+        .snapshot_lock = if (builtin.os.tag == .macos) &self.pipeline_cache_lock else null,
         .get_data = self.device_functions.get_pipeline_cache_data,
         .generation = self.pipeline_cache_generation.load(.acquire),
         .maximum_bytes = maximum_pipeline_cache_bytes,
@@ -2632,17 +2644,7 @@ const ComputePipelineCompileJob = struct {
             .stage = stage,
             .layout = work.renderer.compute_pipeline_layout,
         };
-        if (work.renderer.device_functions.create_compute_pipelines(
-            work.renderer.device,
-            // The default VkPipelineCache synchronizes concurrent pipeline
-            // creation internally. Compute jobs must share the persisted
-            // cache just like graphics jobs, including on the worker thread.
-            work.renderer.driver_pipeline_cache,
-            1,
-            @ptrCast(&info),
-            null,
-            @ptrCast(&work.pipeline),
-        ) != vk.success) {
+        if (work.renderer.createCachedPipeline(&info, &work.pipeline) != vk.success) {
             if (work.pipeline != 0) work.renderer.device_functions.destroy_pipeline(work.renderer.device, work.pipeline, null);
             work.pipeline = 0;
             work.failure = Error.ComputePipelineCreationFailed;
@@ -2900,11 +2902,13 @@ fn colorTargetFormat(descriptor: gpu.resources.ColorTarget) ?ColorTargetFormat {
             7 => .{ .vulkan = vk.format_r32_sfloat, .bytes_per_texel = 4 },
             else => null,
         },
-        // DATA_FORMAT_16_16. Yotei's G-buffer uses UNORM; deferred lighting
-        // uses FLOAT for the same two-channel layout.
+        // DATA_FORMAT_16_16. Keep integer render targets compatible with
+        // their RG16 texture views, including Jusant's 2x2 UINT target.
         5 => switch (descriptor.number_type) {
             0 => .{ .vulkan = vk.format_r16g16_unorm, .bytes_per_texel = 4 },
             1 => .{ .vulkan = vk.format_r16g16_snorm, .bytes_per_texel = 4 },
+            4 => .{ .vulkan = vk.format_r16g16_uint, .bytes_per_texel = 4 },
+            5 => .{ .vulkan = vk.format_r16g16_sint, .bytes_per_texel = 4 },
             7 => .{ .vulkan = vk.format_r16g16_sfloat, .bytes_per_texel = 4 },
             else => null,
         },
@@ -2933,10 +2937,12 @@ fn colorTargetFormat(descriptor: gpu.resources.ColorTarget) ?ColorTargetFormat {
         },
         // DATA_FORMAT_32_32. Unity's two-channel float reduction chain uses
         // this attachment before the final scene compositor samples it.
-        11 => if (descriptor.number_type == 7)
-            .{ .vulkan = vk.format_r32g32_sfloat, .bytes_per_texel = 8 }
-        else
-            null,
+        11 => switch (descriptor.number_type) {
+            4 => .{ .vulkan = vk.format_r32g32_uint, .bytes_per_texel = 8 },
+            5 => .{ .vulkan = vk.format_r32g32_sint, .bytes_per_texel = 8 },
+            7 => .{ .vulkan = vk.format_r32g32_sfloat, .bytes_per_texel = 8 },
+            else => null,
+        },
         // DATA_FORMAT_16_16_16_16.
         12 => switch (descriptor.number_type) {
             0 => .{ .vulkan = vk.format_r16g16b16a16_unorm, .bytes_per_texel = 8 },
@@ -2946,12 +2952,14 @@ fn colorTargetFormat(descriptor: gpu.resources.ColorTarget) ?ColorTargetFormat {
             7 => .{ .vulkan = vk.format_r16g16b16a16_sfloat, .bytes_per_texel = 8 },
             else => null,
         },
-        // DATA_FORMAT_32_32_32_32 + NUMBER_FORMAT_FLOAT. Unity uses this for
+        // DATA_FORMAT_32_32_32_32. Unity uses the floating-point variant for
         // tiny exposure/luminance render targets that feed the final tonemap.
-        14 => if (descriptor.number_type == 7)
-            .{ .vulkan = vk.format_r32g32b32a32_sfloat, .bytes_per_texel = 16 }
-        else
-            null,
+        14 => switch (descriptor.number_type) {
+            4 => .{ .vulkan = vk.format_r32g32b32a32_uint, .bytes_per_texel = 16 },
+            5 => .{ .vulkan = vk.format_r32g32b32a32_sint, .bytes_per_texel = 16 },
+            7 => .{ .vulkan = vk.format_r32g32b32a32_sfloat, .bytes_per_texel = 16 },
+            else => null,
+        },
         else => null,
     };
 }
@@ -6606,7 +6614,7 @@ const DrawScalarScratch = struct {
 
 const SampledDescriptorScratch = struct {
     image_infos: [maximum_sampled_images]vk.DescriptorImageInfo,
-    writes: [maximum_sampled_images]vk.WriteDescriptorSet,
+    writes: [maximum_sampled_images * writes_per_sample]vk.WriteDescriptorSet,
     bindings: [maximum_sampled_images]u32,
 };
 
@@ -6786,6 +6794,7 @@ pub const Renderer = struct {
     specialize_detile: bool = true,
     detile_variants: [64]?struct { key: detile_spirv.Specialization, pipeline: vk.Pipeline } = @splat(null),
     driver_pipeline_cache: vk.PipelineCache,
+    pipeline_cache_lock: std.Io.RwLock = .init,
     pipeline_compile_queue: pipeline_compiler.Queue = .{},
     compute_warmup: ?*pipeline_warmup.Cache = null,
     memory_properties: vk.PhysicalDeviceMemoryProperties,
@@ -7514,7 +7523,7 @@ pub const Renderer = struct {
             var properties = external_host.Properties2{ .p_next = &descriptor_limits };
             get_properties(candidate.physical_device, &properties);
         }
-        const sampled_update_after_bind = options.sampled_update_after_bind and descriptor_indexing_support.descriptor_binding_sampled_image_update_after_bind != 0 and
+        const sampled_update_after_bind = !separate_samplers and options.sampled_update_after_bind and descriptor_indexing_support.descriptor_binding_sampled_image_update_after_bind != 0 and
             descriptor_limits.fits(@as(u64, candidate.info.sampled_image_capacity) * rdna2.spirv.sampled_image_bank_count, maximum_storage_descriptors + 3, maximum_storage_images, maximum_frame_descriptor_sets);
         const sampled_image_nonuniform_indexing = descriptor_indexing_support.shader_sampled_image_array_non_uniform_indexing != 0;
         const storage_buffer_nonuniform_indexing = descriptor_indexing_support.shader_storage_buffer_array_non_uniform_indexing != 0;
@@ -7728,11 +7737,11 @@ pub const Renderer = struct {
         };
         const sampled_image_binding = vk.DescriptorSetLayoutBinding{
             .binding = 1,
-            .descriptor_type = vk.descriptor_type_combined_image_sampler,
+            .descriptor_type = sampled_descriptor_type,
             .descriptor_count = candidate.info.sampled_image_capacity,
             .stage_flags = vk.shader_stage_vertex_bit | vk.shader_stage_fragment_bit | vk.shader_stage_compute_bit,
         };
-        var descriptor_bindings: [11 + maximum_storage_images]vk.DescriptorSetLayoutBinding = undefined;
+        var descriptor_bindings: [11 + maximum_storage_images + @intFromBool(separate_samplers)]vk.DescriptorSetLayoutBinding = undefined;
         descriptor_bindings[0] = storage_binding;
         descriptor_bindings[1] = sampled_image_binding;
         for (0..maximum_storage_images) |index| {
@@ -7753,19 +7762,19 @@ pub const Renderer = struct {
         };
         descriptor_bindings[3 + maximum_storage_images] = .{
             .binding = sampled_image_3d_descriptor_binding,
-            .descriptor_type = vk.descriptor_type_combined_image_sampler,
+            .descriptor_type = sampled_descriptor_type,
             .descriptor_count = candidate.info.sampled_image_capacity,
             .stage_flags = vk.shader_stage_vertex_bit | vk.shader_stage_fragment_bit | vk.shader_stage_compute_bit,
         };
         descriptor_bindings[4 + maximum_storage_images] = .{
             .binding = sampled_image_cube_descriptor_binding,
-            .descriptor_type = vk.descriptor_type_combined_image_sampler,
+            .descriptor_type = sampled_descriptor_type,
             .descriptor_count = candidate.info.sampled_image_capacity,
             .stage_flags = vk.shader_stage_vertex_bit | vk.shader_stage_fragment_bit | vk.shader_stage_compute_bit,
         };
         descriptor_bindings[5 + maximum_storage_images] = .{
             .binding = sampled_image_2d_array_descriptor_binding,
-            .descriptor_type = vk.descriptor_type_combined_image_sampler,
+            .descriptor_type = sampled_descriptor_type,
             .descriptor_count = candidate.info.sampled_image_capacity,
             .stage_flags = vk.shader_stage_vertex_bit | vk.shader_stage_fragment_bit | vk.shader_stage_compute_bit,
         };
@@ -7777,7 +7786,7 @@ pub const Renderer = struct {
         };
         descriptor_bindings[7 + maximum_storage_images] = .{
             .binding = sampled_image_comparison_2d_descriptor_binding,
-            .descriptor_type = vk.descriptor_type_combined_image_sampler,
+            .descriptor_type = sampled_descriptor_type,
             .descriptor_count = candidate.info.sampled_image_capacity,
             .stage_flags = vk.shader_stage_vertex_bit | vk.shader_stage_fragment_bit | vk.shader_stage_compute_bit,
         };
@@ -7790,11 +7799,17 @@ pub const Renderer = struct {
         for ([_]u32{ rdna2.spirv.sampled_image_uint_2d_descriptor_binding, rdna2.spirv.sampled_image_sint_2d_descriptor_binding }, 0..) |binding, index| {
             descriptor_bindings[9 + maximum_storage_images + index] = .{
                 .binding = binding,
-                .descriptor_type = vk.descriptor_type_combined_image_sampler,
+                .descriptor_type = sampled_descriptor_type,
                 .descriptor_count = candidate.info.sampled_image_capacity,
                 .stage_flags = vk.shader_stage_vertex_bit | vk.shader_stage_fragment_bit | vk.shader_stage_compute_bit,
             };
         }
+        if (separate_samplers) descriptor_bindings[11 + maximum_storage_images] = .{
+            .binding = rdna2.spirv.sampler_descriptor_binding,
+            .descriptor_type = vk.descriptor_type_sampler,
+            .descriptor_count = candidate.info.sampled_image_capacity,
+            .stage_flags = sampled_image_binding.stage_flags,
+        };
         var descriptor_binding_flags: [descriptor_bindings.len]vk.Flags = @splat(0);
         if (descriptor_partially_bound) {
             @memset(&descriptor_binding_flags, vk.descriptor_binding_partially_bound_bit);
@@ -7833,18 +7848,22 @@ pub const Renderer = struct {
             .descriptor_count = (maximum_storage_descriptors + 3) * maximum_frame_descriptor_sets,
         };
         const image_pool_size = vk.DescriptorPoolSize{
-            .descriptor_type = vk.descriptor_type_combined_image_sampler,
+            .descriptor_type = sampled_descriptor_type,
             .descriptor_count = candidate.info.sampled_image_capacity * rdna2.spirv.sampled_image_bank_count * maximum_frame_descriptor_sets,
         };
         const storage_image_pool_size = vk.DescriptorPoolSize{
             .descriptor_type = vk.descriptor_type_storage_image,
             .descriptor_count = maximum_storage_images * maximum_frame_descriptor_sets,
         };
-        const pool_sizes = [_]vk.DescriptorPoolSize{ pool_size, image_pool_size, storage_image_pool_size };
+        const sampler_pool_size = vk.DescriptorPoolSize{
+            .descriptor_type = vk.descriptor_type_sampler,
+            .descriptor_count = candidate.info.sampled_image_capacity * maximum_frame_descriptor_sets,
+        };
+        const pool_sizes = [_]vk.DescriptorPoolSize{ pool_size, image_pool_size, storage_image_pool_size, sampler_pool_size };
         const descriptor_pool_info = vk.DescriptorPoolCreateInfo{
             .flags = if (sampled_update_after_bind) vk.descriptor_pool_create_update_after_bind_bit else 0,
             .max_sets = maximum_frame_descriptor_sets,
-            .pool_size_count = pool_sizes.len,
+            .pool_size_count = if (separate_samplers) pool_sizes.len else pool_sizes.len - 1,
             .pool_sizes = &pool_sizes,
         };
         var descriptor_pool: vk.DescriptorPool = 0;
@@ -8124,7 +8143,7 @@ pub const Renderer = struct {
             // Descriptor capacity and generated code can depend on the GPU's
             // features. Never replay another device/driver's SPIR-V catalog.
             var path_buffer: [1024]u8 = undefined;
-            const cache_path = std.fmt.bufPrint(&path_buffer, "{s}/{x:0>8}-{x:0>8}-{s}", .{
+            const cache_path = std.fmt.bufPrint(&path_buffer, "{s}/{x:0>8}-{x:0>8}-{s}" ++ title_cache.device_suffix, .{
                 directory,                                                            renderer.device_info.vendor_id, renderer.device_info.device_id,
                 std.fmt.bytesToHex(renderer.device_info.pipeline_cache_uuid, .lower),
             }) catch null;
@@ -10643,6 +10662,7 @@ pub const Renderer = struct {
         }
         var module = try analysis.translateSpirv(self.allocator, .{
             .stage = .compute,
+            .buffer_atomic_acq_rel = self.device_info.needsAtomicRmwOrdering(),
             .omit_unobserved_exec_selects = @atomicLoad(bool, &omit_unobserved_exec_selects, .monotonic),
             .local_size = local_size,
             .physical_local_size = try @import("compute_shape.zig").fit(local_size, self.device_info.max_compute_work_group_size, self.device_info.max_compute_work_group_invocations),
@@ -11578,6 +11598,7 @@ pub const Renderer = struct {
         // recognized query family its validated longer traversal budget.
         const module_lease = self.compute_translations.acquirePrepared(self.allocator, &analysis.program, .{
             .stage = .compute,
+            .buffer_atomic_acq_rel = self.device_info.needsAtomicRmwOrdering(),
             .omit_unobserved_exec_selects = @atomicLoad(bool, &omit_unobserved_exec_selects, .monotonic),
             .program_address = if (gpu.resource_checkpoints.hasStaticCalls(analysis.program.instructions.items, if (analysis.resource_checkpoints) |*plan| plan else null)) bindings.program_address else 0,
             .local_size = local_size,
@@ -11608,6 +11629,7 @@ pub const Renderer = struct {
             .gds_storage = uses_gds,
             .descriptor_array_length = maximum_storage_descriptors,
             .scalar_memories = resources.scalar_memories[0..resources.scalar_memory_count],
+            .separate_samplers = separate_samplers,
             .sampled_image_array_length = self.device_info.sampled_image_capacity,
             .specialized_scalar_prefix_end = resources.specialized_scalar_prefix_end,
             .zero_unmapped_flat_loads = yotei_empty_cluster_flat_read,
@@ -15835,6 +15857,20 @@ pub const Renderer = struct {
         self.destroyPipeline(work.pipeline);
     }
 
+    fn createCachedPipeline(self: *Renderer, info: anytype, pipeline: *vk.Pipeline) vk.Result {
+        // Keep compilers concurrent. Only the MoltenVK snapshot worker
+        // needs exclusive access between vkGetPipelineCacheData calls.
+        const io = std.Io.Threaded.global_single_threaded.io();
+        if (builtin.os.tag == .macos) self.pipeline_cache_lock.lockSharedUncancelable(io);
+        defer if (builtin.os.tag == .macos) self.pipeline_cache_lock.unlockShared(io);
+        const create = switch (@TypeOf(info.*)) {
+            vk.ComputePipelineCreateInfo => self.device_functions.create_compute_pipelines,
+            vk.GraphicsPipelineCreateInfo => self.device_functions.create_graphics_pipelines,
+            else => @compileError("unsupported pipeline type"),
+        };
+        return create(self.device, self.driver_pipeline_cache, 1, @ptrCast(info), null, @ptrCast(pipeline));
+    }
+
     pub fn smokeTest(self: *Renderer) Error!SmokeReport {
         const word_count = 16;
         const byte_count = word_count * @sizeOf(u32);
@@ -15872,7 +15908,7 @@ pub const Renderer = struct {
         };
         const pipeline_info = vk.ComputePipelineCreateInfo{ .stage = stage, .layout = self.compute_pipeline_layout };
         var pipeline: vk.Pipeline = 0;
-        if (self.device_functions.create_compute_pipelines(self.device, self.driver_pipeline_cache, 1, @ptrCast(&pipeline_info), null, @ptrCast(&pipeline)) != vk.success) {
+        if (self.createCachedPipeline(&pipeline_info, &pipeline) != vk.success) {
             return Error.ComputePipelineCreationFailed;
         }
         _ = self.pipeline_cache_generation.fetchAdd(1, .release);
@@ -16889,14 +16925,7 @@ pub const Renderer = struct {
             .render_pass = render_pass,
         };
         var pipeline: vk.Pipeline = 0;
-        if (self.device_functions.create_graphics_pipelines(
-            self.device,
-            self.driver_pipeline_cache,
-            1,
-            @ptrCast(&info),
-            null,
-            @ptrCast(&pipeline),
-        ) != vk.success) {
+        if (self.createCachedPipeline(&info, &pipeline) != vk.success) {
             return Error.GraphicsPipelineCreationFailed;
         }
         _ = self.pipeline_cache_generation.fetchAdd(1, .release);
@@ -20241,7 +20270,7 @@ pub const Renderer = struct {
         defer self.device_functions.destroy_shader_module(self.device, shader, null);
         const info = vk.ComputePipelineCreateInfo{ .stage = .{ .stage = vk.shader_stage_compute_bit, .module = shader, .name = "main" }, .layout = layout };
         var pipeline: vk.Pipeline = 0;
-        if (self.device_functions.create_compute_pipelines(self.device, self.driver_pipeline_cache, 1, @ptrCast(&info), null, @ptrCast(&pipeline)) != vk.success) return Error.ComputePipelineCreationFailed;
+        if (self.createCachedPipeline(&info, &pipeline) != vk.success) return Error.ComputePipelineCreationFailed;
         self.alpha_preserve_set_layout = set_layout;
         self.alpha_preserve_pipeline_layout = layout;
         self.alpha_preserve_pipeline = pipeline;
@@ -27603,6 +27632,7 @@ pub const Renderer = struct {
         const fragment_translate_started = self.resourceTimestampNs();
         const fragment_lease = self.graphics_translations.acquirePrepared(self.allocator, &fragment_analysis.program, .{
             .stage = .fragment,
+            .buffer_atomic_acq_rel = self.device_info.needsAtomicRmwOrdering(),
             .omit_unobserved_exec_selects = @atomicLoad(bool, &omit_unobserved_exec_selects, .monotonic),
             .wave32 = graphicsWave32(state, .pixel),
             .program_address = if (gpu.resource_checkpoints.hasStaticCalls(fragment_analysis.program.instructions.items, if (fragment_analysis.resource_checkpoints) |*plan| plan else null)) fragment_address else 0,
@@ -27642,6 +27672,7 @@ pub const Renderer = struct {
             .descriptor_array_length = maximum_storage_descriptors,
             .scalar_memories = fragment_storage.scalar_memories[0..fragment_storage.scalar_memory_count],
             .flat_memories = fragment_storage.flat_memories[0..fragment_storage.flat_memory_count],
+            .separate_samplers = separate_samplers,
             .sampled_image_array_length = self.device_info.sampled_image_capacity,
             .scalar_registers = fragment_scalar_regs[0..fragment_scalar_count],
             .dynamic_scalar_binding = if (fragment_scalar_count != 0) .{
@@ -27966,6 +27997,7 @@ pub const Renderer = struct {
             else
                 self.graphics_translations.acquirePrepared(self.allocator, &vertex_program, .{
                     .stage = .vertex,
+                    .buffer_atomic_acq_rel = self.device_info.needsAtomicRmwOrdering(),
                     .omit_unobserved_exec_selects = @atomicLoad(bool, &omit_unobserved_exec_selects, .monotonic),
                     .wave32 = graphicsWave32(state, vertex_stage),
                     .program_address = if (gpu.resource_checkpoints.hasStaticCalls(vertex_instructions, if (vertex_analysis.resource_checkpoints) |*plan| plan else null)) vertex_address else 0,
@@ -27993,6 +28025,7 @@ pub const Renderer = struct {
                     .vertex_parameter_sources = &fragment_input_controls,
                     .descriptor_array_length = maximum_storage_descriptors,
                     .scalar_memories = vertex_storage.scalar_memories[0..vertex_storage.scalar_memory_count],
+                    .separate_samplers = separate_samplers,
                     .sampled_image_array_length = self.device_info.sampled_image_capacity,
                 }, vertex_pipeline_options, vertex_translation_key);
             if (vertex_module_result) |vertex_lease| {
@@ -29831,6 +29864,22 @@ pub const Renderer = struct {
         return true;
     }
 
+    fn writeSampledSlot(self: *Renderer, writes: []vk.WriteDescriptorSet, binding: u32, slot: u32, info: *const vk.DescriptorImageInfo) void {
+        writes[0] = .{
+            .destination_set = self.descriptor_set,
+            .destination_binding = binding,
+            .destination_array_element = slot,
+            .descriptor_count = 1,
+            .descriptor_type = sampled_descriptor_type,
+            .image_info = info,
+        };
+        if (separate_samplers) {
+            writes[1] = writes[0];
+            writes[1].destination_binding = rdna2.spirv.sampler_descriptor_binding;
+            writes[1].descriptor_type = vk.descriptor_type_sampler;
+        }
+    }
+
     /// Publish all sampled-image bindings for one draw/dispatch in a single
     /// driver call. Unity commonly binds six or more images per draw; issuing
     /// one vkUpdateDescriptorSets call for every binding made descriptor setup
@@ -29864,19 +29913,11 @@ pub const Renderer = struct {
                 .image_view = prepared.view,
                 .image_layout = prepared.descriptor_layout,
             };
-            writes[index] = .{
-                .destination_set = self.descriptor_set,
-                .destination_binding = bindings[index],
-                .destination_array_element = @intCast(index),
-                .descriptor_count = 1,
-                .descriptor_type = vk.descriptor_type_combined_image_sampler,
-                .image_info = @ptrCast(&image_infos[index]),
-                .buffer_info = null,
-            };
+            self.writeSampledSlot(writes[index * writes_per_sample ..], bindings[index], @intCast(index), &image_infos[index]);
         }
         self.device_functions.update_descriptor_sets(
             self.device,
-            @intCast(images.len),
+            @intCast(images.len * writes_per_sample),
             writes,
             0,
             null,
@@ -37684,7 +37725,7 @@ pub const Renderer = struct {
     }
 
     fn replayDrawDescriptors(self: *Renderer) void {
-        var writes: [maximum_storage_descriptors + 48]vk.WriteDescriptorSet = undefined;
+        var writes: [maximum_storage_descriptors + 48 * writes_per_sample]vk.WriteDescriptorSet = undefined;
         var count: usize = 0;
         for (self.draw_reuse_storage, 0..) |info, index| {
             if (!self.draw_reuse_storage_used[index] or info.buffer == 0) continue;
@@ -37711,15 +37752,8 @@ pub const Renderer = struct {
         }
         if (builtin.os.tag == .macos) self.flushStorageDescriptors();
         for (self.draw_reuse_images[0..self.draw_reuse_image_count]) |*image| {
-            writes[count] = .{
-                .destination_set = self.descriptor_set,
-                .destination_binding = image.binding,
-                .destination_array_element = image.element,
-                .descriptor_count = 1,
-                .descriptor_type = vk.descriptor_type_combined_image_sampler,
-                .image_info = @ptrCast(&image.info),
-            };
-            count += 1;
+            self.writeSampledSlot(writes[count..], image.binding, image.element, &image.info);
+            count += writes_per_sample;
         }
         std.debug.assert(self.draw_reuse_storage_image_count == 0);
         if (count != 0) self.device_functions.update_descriptor_sets(self.device, @intCast(count), &writes, 0, null);
@@ -38326,14 +38360,7 @@ pub const Renderer = struct {
             .stage = stage,
             .layout = self.detile_pipeline_layout,
         };
-        if (self.device_functions.create_compute_pipelines(
-            self.device,
-            self.driver_pipeline_cache,
-            1,
-            @ptrCast(&pipeline_info),
-            null,
-            @ptrCast(&self.detile_pipeline),
-        ) != vk.success) return Error.ComputePipelineCreationFailed;
+        if (self.createCachedPipeline(&pipeline_info, &self.detile_pipeline) != vk.success) return Error.ComputePipelineCreationFailed;
         _ = self.pipeline_cache_generation.fetchAdd(1, .release);
     }
 
@@ -38541,7 +38568,7 @@ pub const Renderer = struct {
             .layout = self.detile_pipeline_layout,
         };
         var pipeline: vk.Pipeline = 0;
-        if (self.device_functions.create_compute_pipelines(self.device, self.driver_pipeline_cache, 1, @ptrCast(&info), null, @ptrCast(&pipeline)) != vk.success) {
+        if (self.createCachedPipeline(&info, &pipeline) != vk.success) {
             if (pipeline != 0) self.device_functions.destroy_pipeline(self.device, pipeline, null);
             return Error.ComputePipelineCreationFailed;
         }
@@ -48491,13 +48518,15 @@ fn choosePhysicalDevice(
         info.timestamp_valid_bits = families[family_index].timestamp_valid_bits;
         info.timestamp_period = limits.timestamp_period;
         const other_descriptors = maximum_storage_descriptors + maximum_storage_images + 2;
+        const sampler_banks = if (separate_samplers) 1 else rdna2.spirv.sampled_image_bank_count;
+        const resources_per_slot = rdna2.spirv.sampled_image_bank_count + @as(u32, @intFromBool(separate_samplers));
         info.sampled_image_capacity = @min(
             maximum_sampled_images,
-            limits.max_per_stage_descriptor_samplers / rdna2.spirv.sampled_image_bank_count,
+            limits.max_per_stage_descriptor_samplers / sampler_banks,
             limits.max_per_stage_descriptor_sampled_images / rdna2.spirv.sampled_image_bank_count,
-            limits.max_descriptor_set_samplers / rdna2.spirv.sampled_image_bank_count,
+            limits.max_descriptor_set_samplers / sampler_banks,
             limits.max_descriptor_set_sampled_images / rdna2.spirv.sampled_image_bank_count,
-            (limits.max_per_stage_resources -| other_descriptors) / rdna2.spirv.sampled_image_bank_count,
+            (limits.max_per_stage_resources -| other_descriptors) / resources_per_slot,
         );
         if (info.sampled_image_capacity == 0) continue;
         @memcpy(info.name_bytes[0..name_length], name_source[0..name_length]);
@@ -51320,7 +51349,7 @@ test "captured RG32F color target retains its layout and two-channel exports" {
     try std.testing.expectEqual(null, colorTargetFormat(descriptor));
 }
 
-test "RG16F color targets use the matching two-channel attachment format" {
+test "RG16 color targets use the matching two-channel attachment format" {
     var descriptor = std.mem.zeroes(gpu.resources.ColorTarget);
     descriptor.format = 5;
     descriptor.number_type = 7;
@@ -51333,6 +51362,20 @@ test "RG16F color targets use the matching two-channel attachment format" {
     const unorm16x2 = colorTargetFormat(descriptor).?;
     try std.testing.expectEqual(vk.format_r16g16_unorm, unorm16x2.vulkan);
     try std.testing.expectEqual(@as(u8, 4), unorm16x2.bytes_per_texel);
+}
+
+test "integer color exports match the signedness and size of their sampled views" {
+    var descriptor = std.mem.zeroes(gpu.resources.ColorTarget);
+    for ([_]u8{ 5, 11, 14 }, [_]u16{ 27, 62, 75 }, [_]u8{ 4, 8, 16 }) |format, image, bytes| {
+        descriptor.format = @intCast(format);
+        for ([_]rdna2.spirv.ColorExportType{ .uint32, .sint32 }, 0..) |export_type, signed| {
+            descriptor.number_type = @intCast(4 + signed);
+            const integer = colorTargetFormat(descriptor).?;
+            try std.testing.expectEqual(sampledImageFormat(image + @as(u16, @intCast(signed)), false).?, integer.vulkan);
+            try std.testing.expectEqual(bytes, integer.bytes_per_texel);
+            try std.testing.expectEqual(export_type, colorTargetExportType(descriptor));
+        }
+    }
 }
 
 test "10-10-10-2 UNORM color targets use the matching packed Vulkan format" {
