@@ -31,8 +31,9 @@
 
 The [macOS launcher](docs/macos.md) builds as one Universal 2 app for Intel and
 Apple Silicon. It includes an experimental x86-64 runner, which requires
-Rosetta on Apple Silicon. The macOS port can display guest-written frames.
-GPU rendering remains available on Windows and Linux only.
+Rosetta on Apple Silicon. Experimental GPU rendering uses the bundled
+MoltenVK library. The launcher can also display guest-written VideoOut frames
+with GPU rendering disabled.
 
 ### Windows and Linux
 

@@ -6,6 +6,11 @@
     .fingerprint = 0x70cc9aa6f444796,
     .minimum_zig_version = "0.16.0",
     .dependencies = .{
+        .moltenvk = .{
+            .url = "https://github.com/KhronosGroup/MoltenVK/releases/download/v1.4.2/MoltenVK-macos.tar",
+            .hash = "N-V-__8AAE_YiwPIE_JJGNssqD-hldlwyTTI7tQDZMXFtb9m",
+            .lazy = true,
+        },
         .spirv_cross = .{
             .url = "https://github.com/KhronosGroup/SPIRV-Cross/archive/a0fba56c34a6700f1724bf9b751da5b488a3775c.tar.gz",
             .hash = "N-V-__8AAHmjuACJQQj6LAdUGiH_9UXgzBdEV3OZYRBHlemv",

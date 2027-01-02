@@ -16,13 +16,12 @@
 "Clear search" = "مسح البحث";
 "Data folder" = "مجلد البيانات";
 "Drop a game folder with eboot.bin or a ZAR archive here." = "أفلت هنا مجلد لعبة يحتوي على eboot.bin أو أرشيف ZAR.";
-"Experimental CPU support. GPU rendering is unavailable. Only run trusted games." = "دعم المعالج تجريبي. التصيير بمعالج الرسوميات غير متاح. شغّل ألعابًا موثوقة فقط.";
+"Experimental CPU and GPU support. Only run trusted games." = "دعم المعالج ومعالج الرسومات تجريبي. شغّل الألعاب الموثوقة فقط.";
 "Extract" = "استخراج";
 "Extract archive…" = "استخراج أرشيف…";
 "Extracting…" = "جارٍ الاستخراج…";
 "FPS limit" = "حد الإطارات في الثانية";
 "Favorites" = "المفضلة";
-"GPU rendering is unavailable. The screen may stay black." = "عرض الرسومات عبر معالج الرسومات غير متاح. قد تبقى الشاشة سوداء.";
 "Game runner" = "مشغّل الألعاب";
 "Go to library" = "انتقل إلى المكتبة";
 "Graphics" = "الرسومات";
@@ -49,6 +48,7 @@
 "Settings…" = "الإعدادات…";
 "Show FPS" = "عرض معدل الإطارات";
 "Show in Finder" = "إظهار في Finder";
+"Some games may show a black screen." = "قد تظهر شاشة سوداء في بعض الألعاب.";
 "Sound" = "الصوت";
 "Speed" = "السرعة";
 "Stop" = "إيقاف";
@@ -57,6 +57,7 @@
 "This path already exists. Choose a new folder name." = "المسار موجود بالفعل. اختر اسم مجلد جديدًا.";
 "Unavailable" = "غير متاح";
 "Unlimited" = "غير محدود";
+"Use MoltenVK (experimental)" = "استخدام MoltenVK (تجريبي)";
 "Use built-in runner" = "استخدام المشغّل المدمج";
 "Use the star on a game to keep it here." = "اضغط على نجمة اللعبة لإضافتها هنا.";
 "View" = "العرض";

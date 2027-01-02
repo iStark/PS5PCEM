@@ -770,7 +770,12 @@ const Loader = struct {
         const names: []const [:0]const u8 = switch (builtin.os.tag) {
             .windows => &.{"vulkan-1.dll"},
             .linux => &.{ "libvulkan.so.1", "libvulkan.so" },
-            .macos => &.{ "libvulkan.1.dylib", "libvulkan.dylib" },
+            // Load MoltenVK directly, without a system SDK, loader or ICD manifest.
+            // The app and the standalone build use different install layouts.
+            .macos => &.{
+                "@executable_path/../Frameworks/libMoltenVK.dylib",
+                "@executable_path/../lib/libMoltenVK.dylib",
+            },
             else => &.{},
         };
         for (names) |name| {
@@ -7180,6 +7185,7 @@ pub const Renderer = struct {
     last_flush_caller: usize = 0,
     /// One zeroed swizzle block, the source for in-place target fills.
     zero_block_buffer: ?OwnedBuffer = null,
+    storage_padding: ?OwnedBuffer = null,
     filled_target_regions: u64 = 0,
     release_drain_caller: usize = 0,
     depth_target_count: u32 = 0,
@@ -7627,6 +7633,10 @@ pub const Renderer = struct {
         };
         var device_extension_names: [10][*:0]const u8 = undefined;
         var device_extension_count: u32 = 0;
+        if (physicalDeviceSupportsExtension(allocator, &instance_functions, candidate.physical_device, "VK_KHR_portability_subset")) {
+            device_extension_names[device_extension_count] = "VK_KHR_portability_subset";
+            device_extension_count += 1;
+        }
         if (image_view_min_lod) {
             device_extension_names[device_extension_count] = "VK_EXT_image_view_min_lod";
             device_extension_count += 1;
@@ -8102,6 +8112,11 @@ pub const Renderer = struct {
         try renderer.writeMapped(renderer.gds_buffer.?, renderer.gds_storage.items);
         renderer.gds_host_dirty = false;
         renderer.updateGdsDescriptor(renderer.gds_buffer.?);
+        if (builtin.os.tag == .macos) {
+            // Give gaps in a contiguous descriptor update their own binding.
+            // A one-byte range exposes zero complete words to OpArrayLength.
+            renderer.storage_padding = try renderer.createBuffer(4, vk.buffer_usage_storage_buffer_bit, 0);
+        }
         renderer.createDetilePass() catch |err| {
             std.debug.print("[vulkan] compute detile unavailable: {s}\n", .{@errorName(err)});
         };
@@ -8236,6 +8251,7 @@ pub const Renderer = struct {
         self.draw_upload_spills.deinit(self.allocator);
         if (self.flat_fault_buffer) |buffer| self.destroyBuffer(buffer);
         if (self.zero_block_buffer) |buffer| self.destroyBuffer(buffer);
+        if (self.storage_padding) |buffer| self.destroyBuffer(buffer);
         if (self.sampled_fault_buffer) |buffer| self.destroyBuffer(buffer);
         if (self.linear_upload_buffer) |buffer| self.destroyBuffer(buffer);
         if (self.magnify_source_image) |image| self.destroyImage(image);
@@ -19152,6 +19168,13 @@ pub const Renderer = struct {
             }
         }
         if (sources[0] == null and sources[1] == null) return false;
+        // A Metal texture blit can copy both aspects of a packed depth/stencil
+        // attachment. Isolate a single plane through the existing GPU transfer
+        // buffer. Reserve for both copies before recording the first one.
+        const transfer = if (builtin.os.tag == .macos and depthAttachmentHasStencil(target.format) and target.samples_log2 == 0) blk: {
+            const plan = depthTransferPlan(target) orelse return Error.UnsupportedStorageImage;
+            break :blk try self.storageDepthTransfer(@max(plan.depth_bytes, plan.stencil_bytes));
+        } else null;
         const command_buffer = try self.beginOneShot();
         defer self.releaseOneShot(command_buffer);
         const range = vk.ImageSubresourceRange{ .aspect_mask = target.aspectMask() };
@@ -19174,7 +19197,11 @@ pub const Renderer = struct {
                 .destination_subresource = .{ .aspect_mask = aspect },
                 .extent = .{ .width = @min(target.width, source.target.width), .height = @min(target.height, source.target.height), .depth = 1 },
             };
-            self.device_functions.cmd_copy_image(command_buffer, source.image.handle, vk.image_layout_transfer_src_optimal, destination.image.handle, vk.image_layout_transfer_dst_optimal, 1, @ptrCast(&copy));
+            if (transfer) |buffer| {
+                self.copyImagePlane(command_buffer, buffer, source.image.handle, destination.image.handle, aspect, aspect, copy.extent);
+            } else {
+                self.device_functions.cmd_copy_image(command_buffer, source.image.handle, vk.image_layout_transfer_src_optimal, destination.image.handle, vk.image_layout_transfer_dst_optimal, 1, @ptrCast(&copy));
+            }
             try self.transitionTrackedImage(command_buffer, source.image.handle, source_range, source_usage);
             self.depth_targets.items[source_index.?].shader_read_layout = source_usage.layout == vk.image_layout_shader_read_only_optimal;
         }
@@ -19548,7 +19575,9 @@ pub const Renderer = struct {
         if (buffer.width == 0 or buffer.height == 0) return;
         const memory = self.guest_memory orelse return;
         const pitch = if (buffer.pitch_in_pixels != 0) buffer.pitch_in_pixels else buffer.width;
+        if (pitch < buffer.width or pitch > 16384 or buffer.height > 16384) return;
         const wanted = @as(usize, pitch) * buffer.height * 4;
+        if (wanted > maximum_frame_bytes) return;
         self.guest_frame_scratch.resize(self.allocator, wanted) catch return;
         if (!memory.read(memory.context, buffer.address, self.guest_frame_scratch.items)) return;
         const coloured = countNonblackRgb(self.guest_frame_scratch.items);
@@ -29539,16 +29568,47 @@ pub const Renderer = struct {
             // Public staging outside a reserved draw/dispatch remains eager.
             // Also preserve ordering when the diagnostic toggle changes.
             self.flushStorageDescriptors();
-            self.device_functions.update_descriptor_sets(self.device, 1, @ptrCast(&write), 0, null);
+            if (builtin.os.tag == .macos)
+                self.writeStoragePrefix(descriptor_index + 1)
+            else
+                self.device_functions.update_descriptor_sets(self.device, 1, @ptrCast(&write), 0, null);
         }
         if (self.draw_upload_buffer) |ring| {
             if (buffer == ring.handle) self.draw_upload_batch_uses_ring = true;
         }
     }
 
+    // MoltenVK 1.4.2 indexes the Metal buffer-size table from zero for each
+    // VkWriteDescriptorSet, even with a nonzero dstArrayElement. Publish the
+    // active prefix in one write so OpArrayLength sees each buffer's own range.
+    fn writeStoragePrefix(self: *Renderer, count: u32) void {
+        var infos: [maximum_storage_descriptors]vk.DescriptorBufferInfo = undefined;
+        for (infos[0..count], 0..) |*info, index| {
+            const buffer = self.active_storage_buffers[index];
+            info.* = if (buffer == 0)
+                .{ .buffer = self.storage_padding.?.handle, .offset = 0, .range = 1 }
+            else
+                .{ .buffer = buffer, .offset = self.active_storage_offsets[index], .range = self.active_storage_ranges[index] };
+        }
+        const write = vk.WriteDescriptorSet{
+            .destination_set = self.descriptor_set,
+            .destination_binding = 0,
+            .destination_array_element = 0,
+            .descriptor_count = count,
+            .descriptor_type = vk.descriptor_type_storage_buffer,
+            .buffer_info = &infos,
+        };
+        self.device_functions.update_descriptor_sets(self.device, 1, @ptrCast(&write), 0, null);
+    }
+
     fn flushStorageDescriptors(self: *Renderer) void {
         var remaining = self.pending_storage_descriptors;
         if (remaining == 0) return;
+        if (builtin.os.tag == .macos) {
+            self.writeStoragePrefix(maximum_storage_descriptors - @clz(remaining));
+            self.pending_storage_descriptors = 0;
+            return;
+        }
         var infos: [maximum_storage_descriptors]vk.DescriptorBufferInfo = undefined;
         var writes: [maximum_storage_descriptors]vk.WriteDescriptorSet = undefined;
         var count: usize = 0;
@@ -31290,6 +31350,34 @@ pub const Renderer = struct {
         return selected;
     }
 
+    fn copyImagePlane(
+        self: *Renderer,
+        commands: vk.CommandBuffer,
+        transfer: OwnedBuffer,
+        source: vk.Image,
+        destination: vk.Image,
+        source_aspect: u32,
+        destination_aspect: u32,
+        extent: vk.Extent3D,
+    ) void {
+        self.orderStorageTransferWrite(commands, transfer);
+        var copy = vk.BufferImageCopy{
+            .image_subresource = .{ .aspect_mask = source_aspect },
+            .image_extent = extent,
+        };
+        self.device_functions.cmd_copy_image_to_buffer(commands, source, vk.image_layout_transfer_src_optimal, transfer.handle, 1, @ptrCast(&copy));
+        const readable = vk.BufferMemoryBarrier{
+            .source_access_mask = vk.access_transfer_write_bit,
+            .destination_access_mask = vk.access_transfer_read_bit,
+            .buffer = transfer.handle,
+            .offset = 0,
+            .size = transfer.size,
+        };
+        self.device_functions.cmd_pipeline_barrier(commands, vk.pipeline_stage_transfer_bit, vk.pipeline_stage_transfer_bit, 0, 0, null, 1, @ptrCast(&readable), 0, null);
+        copy.image_subresource.aspect_mask = destination_aspect;
+        self.device_functions.cmd_copy_buffer_to_image(commands, transfer.handle, destination, vk.image_layout_transfer_dst_optimal, 1, @ptrCast(&copy));
+    }
+
     // Depth/stencil images cannot have STORAGE usage. Preserve their exact
     // D16/D32/S8 payload through a GPU buffer when IMAGE_LOAD/STORE uses a color
     // view of the same plane, including when CPU depth transfers are disabled.
@@ -31303,24 +31391,15 @@ pub const Renderer = struct {
         defer self.releaseOneShot(command_buffer);
         try self.transitionTrackedImage(command_buffer, depth.image.handle, .{ .aspect_mask = depth.target.aspectMask() }, if (to_depth) image_state.transfer_destination_usage else image_state.transfer_source_usage);
         try self.transitionTrackedImage(command_buffer, storage.image.handle, .{ .aspect_mask = vk.image_aspect_color_bit }, if (to_depth) image_state.transfer_source_usage else image_state.transfer_destination_usage);
-        var barrier = vk.BufferMemoryBarrier{
-            .source_access_mask = vk.access_transfer_read_bit | vk.access_transfer_write_bit,
-            .destination_access_mask = vk.access_transfer_write_bit,
-            .buffer = transfer.handle,
-            .offset = 0,
-            .size = transfer.size,
-        };
-        self.device_functions.cmd_pipeline_barrier(command_buffer, vk.pipeline_stage_transfer_bit, vk.pipeline_stage_transfer_bit, 0, 0, null, 1, @ptrCast(&barrier), 0, null);
-        var copy = vk.BufferImageCopy{
-            .image_subresource = .{ .aspect_mask = if (to_depth) vk.image_aspect_color_bit else source.aspect },
-            .image_extent = .{ .width = depth.target.width, .height = depth.target.height, .depth = 1 },
-        };
-        self.device_functions.cmd_copy_image_to_buffer(command_buffer, if (to_depth) storage.image.handle else depth.image.handle, vk.image_layout_transfer_src_optimal, transfer.handle, 1, @ptrCast(&copy));
-        barrier.source_access_mask = vk.access_transfer_write_bit;
-        barrier.destination_access_mask = vk.access_transfer_read_bit;
-        self.device_functions.cmd_pipeline_barrier(command_buffer, vk.pipeline_stage_transfer_bit, vk.pipeline_stage_transfer_bit, 0, 0, null, 1, @ptrCast(&barrier), 0, null);
-        copy.image_subresource.aspect_mask = if (to_depth) source.aspect else vk.image_aspect_color_bit;
-        self.device_functions.cmd_copy_buffer_to_image(command_buffer, transfer.handle, if (to_depth) depth.image.handle else storage.image.handle, vk.image_layout_transfer_dst_optimal, 1, @ptrCast(&copy));
+        self.copyImagePlane(
+            command_buffer,
+            transfer,
+            if (to_depth) storage.image.handle else depth.image.handle,
+            if (to_depth) depth.image.handle else storage.image.handle,
+            if (to_depth) vk.image_aspect_color_bit else source.aspect,
+            if (to_depth) source.aspect else vk.image_aspect_color_bit,
+            .{ .width = depth.target.width, .height = depth.target.height, .depth = 1 },
+        );
         try self.transitionTrackedImage(command_buffer, depth.image.handle, .{ .aspect_mask = depth.target.aspectMask() }, image_state.depth_attachment_usage);
         try self.transitionTrackedImage(command_buffer, storage.image.handle, .{ .aspect_mask = vk.image_aspect_color_bit }, image_state.storage_usage);
         try self.submitOneShot(command_buffer);
@@ -37609,15 +37688,19 @@ pub const Renderer = struct {
         var count: usize = 0;
         for (self.draw_reuse_storage, 0..) |info, index| {
             if (!self.draw_reuse_storage_used[index] or info.buffer == 0) continue;
-            writes[count] = .{
-                .destination_set = self.descriptor_set,
-                .destination_binding = 0,
-                .destination_array_element = @intCast(index),
-                .descriptor_count = 1,
-                .descriptor_type = vk.descriptor_type_storage_buffer,
-                .buffer_info = @ptrCast(&self.draw_reuse_storage[index]),
-            };
-            count += 1;
+            if (builtin.os.tag == .macos) {
+                self.pending_storage_descriptors |= @as(u64, 1) << @intCast(index);
+            } else {
+                writes[count] = .{
+                    .destination_set = self.descriptor_set,
+                    .destination_binding = 0,
+                    .destination_array_element = @intCast(index),
+                    .descriptor_count = 1,
+                    .descriptor_type = vk.descriptor_type_storage_buffer,
+                    .buffer_info = @ptrCast(&self.draw_reuse_storage[index]),
+                };
+                count += 1;
+            }
             self.active_storage_buffers[index] = info.buffer;
             self.active_storage_offsets[index] = info.offset;
             self.active_storage_ranges[index] = info.range;
@@ -37626,6 +37709,7 @@ pub const Renderer = struct {
                 if (info.buffer == ring.handle) self.draw_upload_batch_uses_ring = true;
             }
         }
+        if (builtin.os.tag == .macos) self.flushStorageDescriptors();
         for (self.draw_reuse_images[0..self.draw_reuse_image_count]) |*image| {
             writes[count] = .{
                 .destination_set = self.descriptor_set,
@@ -40301,16 +40385,20 @@ pub const Renderer = struct {
         // the host frame cache; publish its deferred writeback so the guest
         // bytes being shown are the rendered frame, not stale contents.
         const pitch_pixels = if (buffer.pitch_in_pixels != 0) buffer.pitch_in_pixels else buffer.width;
-        const row_bytes = @as(usize, pitch_pixels) * 4;
-        const needed = row_bytes * buffer.height;
-        self.flushPendingGuestWrite(buffer.address, needed) catch |err| {
+        // A registered guest surface can be tiled or padded. Legacy callers
+        // without a VideoOut pixel format supply a linear RGBA buffer.
+        const tiling_mode = if (buffer.pixel_format == 0) 1 else buffer.tiling_mode;
+        const layout = gpu.scanout.layoutFor(buffer.width, buffer.height, pitch_pixels, tiling_mode) catch return false;
+        const row_bytes = buffer.width * 4;
+        self.flushPendingGuestWrite(buffer.address, layout.required_source_bytes) catch |err| {
             self.last_flip_error = err;
             return false;
         };
-        self.guest_frame_scratch.resize(self.allocator, needed) catch return false;
-
+        self.guest_frame_scratch.resize(self.allocator, layout.staging_bytes) catch return false;
         const memory = self.guest_memory orelse return false;
-        if (!memory.read(memory.context, buffer.address, self.guest_frame_scratch.items)) return false;
+        gpu.scanout.read(self.allocator, layout, memory.context, memory.read, buffer.address, self.guest_frame_scratch.items) catch return false;
+        if (buffer.pixel_format >> 56 == 0x81)
+            gpu.scanout.convert(self.guest_frame_scratch.items, buffer.pixel_format) catch return false;
 
         // Prefer last GPU writeback when the display slot is still cleared /
         // not yet filled by the title (common while multi-draw is stuck after
@@ -50203,9 +50291,12 @@ test "buffer descriptors batch final ranges and preserve eager staging outside d
             calls += 1;
             last_count = count;
             for (writes[0..count]) |write| {
-                std.debug.assert(write.destination_binding == 0 and write.descriptor_count == 1);
-                sets[write.destination_array_element] = write.destination_set;
-                infos[write.destination_array_element] = write.buffer_info.?[0];
+                std.debug.assert(write.destination_binding == 0);
+                if (builtin.os.tag == .macos) std.debug.assert(write.destination_array_element == 0);
+                for (write.buffer_info.?[0..write.descriptor_count], write.destination_array_element..) |info, index| {
+                    sets[index] = write.destination_set;
+                    infos[index] = info;
+                }
             }
         }
     };
@@ -50229,7 +50320,7 @@ test "buffer descriptors batch final ranges and preserve eager staging outside d
     try std.testing.expectEqual(@as(usize, 0), Mock.calls);
     renderer.flushStorageDescriptors();
     try std.testing.expectEqual(@as(usize, 1), Mock.calls);
-    try std.testing.expectEqual(@as(usize, 64), Mock.last_count);
+    try std.testing.expectEqual(@as(usize, if (builtin.os.tag == .macos) 1 else 64), Mock.last_count);
     for (Mock.infos, Mock.sets, 0..) |info, set, index| {
         try std.testing.expectEqual(@as(vk.DescriptorSet, 9), set);
         try std.testing.expectEqual(@as(u64, if (index == 3) 100 else index + 1), info.buffer);
@@ -50258,6 +50349,19 @@ test "buffer descriptors batch final ranges and preserve eager staging outside d
     renderer.flushStorageDescriptors();
     try std.testing.expectEqual(@as(vk.DescriptorSet, 10), Mock.sets[7]);
     try std.testing.expectEqual(@as(u64, 203), Mock.infos[7].buffer);
+
+    if (builtin.os.tag == .macos) {
+        renderer.active_storage_buffers = @splat(0);
+        renderer.storage_padding = .{ .handle = 300, .memory = 0, .size = 4 };
+        renderer.updateStorageDescriptorRangeKnown(0, 301, 0, 32, null);
+        renderer.updateStorageDescriptorRangeKnown(2, 302, 16, 8, null);
+        renderer.flushStorageDescriptors();
+        try std.testing.expectEqual(@as(usize, 1), Mock.last_count);
+        try std.testing.expectEqual(@as(u64, 32), Mock.infos[0].range);
+        try std.testing.expectEqual(@as(u64, 300), Mock.infos[1].buffer);
+        try std.testing.expectEqual(@as(u64, 1), Mock.infos[1].range);
+        try std.testing.expectEqual(@as(u64, 8), Mock.infos[2].range);
+    }
 }
 
 test "interleaved vertex upload checks bytes and offsets, and never wraps pinned descriptors" {

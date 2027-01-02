@@ -1280,7 +1280,7 @@ pub const ImageResolve = extern struct {
 
 pub const ImageCopy = ImageResolve;
 
-pub const PfnVoidFunction = ?*const anyopaque;
+pub const PfnVoidFunction = ?*const fn () callconv(call) void;
 pub const PfnGetInstanceProcAddr = *const fn (?Instance, [*:0]const u8) callconv(call) PfnVoidFunction;
 pub const PfnGetDeviceProcAddr = *const fn (Device, [*:0]const u8) callconv(call) PfnVoidFunction;
 

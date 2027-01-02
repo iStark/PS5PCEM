@@ -16,13 +16,12 @@
 "Clear search" = "清除搜索";
 "Data folder" = "数据文件夹";
 "Drop a game folder with eboot.bin or a ZAR archive here." = "将含有 eboot.bin 的游戏文件夹或 ZAR 压缩包拖放到此处。";
-"Experimental CPU support. GPU rendering is unavailable. Only run trusted games." = "CPU 支持尚处于实验阶段，暂不支持 GPU 渲染。请仅运行可信游戏。";
+"Experimental CPU and GPU support. Only run trusted games." = "CPU 和 GPU 支持尚处于实验阶段。请仅运行可信游戏。";
 "Extract" = "解压";
 "Extract archive…" = "解压文件…";
 "Extracting…" = "正在解压…";
 "FPS limit" = "帧率上限";
 "Favorites" = "收藏";
-"GPU rendering is unavailable. The screen may stay black." = "暂不支持 GPU 渲染，屏幕可能一直显示黑色。";
 "Game runner" = "游戏运行程序";
 "Go to library" = "前往游戏库";
 "Graphics" = "画质";
@@ -49,6 +48,7 @@
 "Settings…" = "设置…";
 "Show FPS" = "显示帧率";
 "Show in Finder" = "在访达中显示";
+"Some games may show a black screen." = "部分游戏可能会出现黑屏。";
 "Sound" = "声音";
 "Speed" = "速度";
 "Stop" = "停止";
@@ -57,6 +57,7 @@
 "This path already exists. Choose a new folder name." = "此路径已存在。请选择新的文件夹名称。";
 "Unavailable" = "不可用";
 "Unlimited" = "无限制";
+"Use MoltenVK (experimental)" = "使用 MoltenVK（实验性功能）";
 "Use built-in runner" = "使用内置运行程序";
 "Use the star on a game to keep it here." = "点击游戏上的星标即可添加到此处。";
 "View" = "视图";

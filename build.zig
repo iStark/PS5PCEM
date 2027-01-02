@@ -702,6 +702,11 @@ fn buildTools(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
     // Guest instructions and the firmware ABI are x86-64. The macOS app and
     // archive helpers are universal. Rosetta translates only the runner.
     const mac_runner = builtin.os.tag == .macos and target.result.os.tag == .macos;
+    const moltenvk = if (mac_runner) b.lazyDependency("moltenvk", .{}) else null;
+    const install_moltenvk = if (moltenvk) |dep|
+        b.addInstallLibFile(dep.path(moltenvk_dylib), "libMoltenVK.dylib")
+    else
+        null;
     const runner_target = if (mac_runner) b.resolveTargetQuery(.{
         .cpu_arch = .x86_64,
         .cpu_model = .baseline,
@@ -764,14 +769,15 @@ fn buildTools(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
         game_run.stack_size = 64 * 1024 * 1024;
     }
     const install_game_run = b.addInstallArtifact(game_run, .{});
+    if (install_moltenvk) |install| install_game_run.step.dependOn(&install.step);
     install_game_run.step.dependOn(d3d12_runtime);
     b.getInstallStep().dependOn(&install_game_run.step);
 
     const build_game_run_step = b.step("build-game-run", "Build only the PS5 title runner");
     build_game_run_step.dependOn(&install_game_run.step);
 
-    const game_run_cmd = if (target.result.os.tag == .windows)
-        b.addSystemCommand(&.{b.getInstallPath(.bin, "game-run.exe")})
+    const game_run_cmd = if (target.result.os.tag == .windows or mac_runner)
+        b.addSystemCommand(&.{b.getInstallPath(.bin, if (mac_runner) "game-run" else "game-run.exe")})
     else
         b.addRunArtifact(game_run);
     game_run_cmd.step.dependOn(b.getInstallStep());
@@ -902,11 +908,15 @@ fn buildTools(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
     // Their diagnostic stack must accommodate those states plus driver calls.
     vulkan_smoke.stack_size = 128 * 1024 * 1024;
     const install_vulkan_smoke = b.addInstallArtifact(vulkan_smoke, .{});
+    if (install_moltenvk) |install| install_vulkan_smoke.step.dependOn(&install.step);
     b.getInstallStep().dependOn(&install_vulkan_smoke.step);
     const build_vulkan_smoke_step = b.step("build-vulkan-smoke", "Build the Vulkan probe without running it");
     build_vulkan_smoke_step.dependOn(&install_vulkan_smoke.step);
 
-    const vulkan_smoke_cmd = b.addRunArtifact(vulkan_smoke);
+    const vulkan_smoke_cmd = if (mac_runner)
+        b.addSystemCommand(&.{b.getInstallPath(.bin, "vulkan-smoke")})
+    else
+        b.addRunArtifact(vulkan_smoke);
     vulkan_smoke_cmd.step.dependOn(&install_vulkan_smoke.step);
     if (b.args) |args| vulkan_smoke_cmd.addArgs(args);
     const vulkan_smoke_step = b.step("vulkan-smoke", "Run the headless Vulkan compute/staging probe");
@@ -980,8 +990,8 @@ fn buildTools(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
     const check_step = b.step("check", "Compile every module without running tests");
     // The SwiftUI bundle requires the host SDK. Leave pure Zig cross-builds
     // from Windows and Linux independent of Apple's command line tools.
-    if (builtin.os.tag == .macos and target.result.os.tag == .macos) {
-        addMacLauncher(b, archive_path, game_run, check_step, test_step);
+    if (moltenvk) |dep| {
+        addMacLauncher(b, archive_path, game_run, dep, check_step, test_step);
     }
     check_step.dependOn(&vulkan_smoke.step);
     if (launcher) |native_launcher| check_step.dependOn(&native_launcher.step);
@@ -1063,7 +1073,9 @@ fn buildTools(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
     b.step("test-d3d12", "Run portable Direct3D 12 boundary tests").dependOn(&b.addRunArtifact(d3d12_tests).step);
 }
 
-fn addMacLauncher(b: *std.Build, archive_path: *std.Build.Module, game_run: *std.Build.Step.Compile, check: *std.Build.Step, tests: *std.Build.Step) void {
+const moltenvk_dylib = "MoltenVK/dynamic/dylib/macOS/libMoltenVK.dylib";
+
+fn addMacLauncher(b: *std.Build, archive_path: *std.Build.Module, game_run: *std.Build.Step.Compile, moltenvk: *std.Build.Dependency, check: *std.Build.Step, tests: *std.Build.Step) void {
     const assemble = b.addSystemCommand(&.{"/bin/bash"});
     assemble.addFileArg(b.path("scripts/build-macos.sh"));
     const app = assemble.addOutputDirectoryArg("PS5PCEM.app");
@@ -1116,6 +1128,8 @@ fn addMacLauncher(b: *std.Build, archive_path: *std.Build.Module, game_run: *std
 
     assemble.addArtifactArg(game_run);
     assemble.addDirectoryArg(b.path("docs/licenses"));
+    assemble.addFileArg(moltenvk.path(moltenvk_dylib));
+    assemble.addFileArg(moltenvk.path("LICENSE"));
     const install = b.addInstallDirectory(.{ .source_dir = app, .install_dir = .bin, .install_subdir = "PS5PCEM.app" });
     b.step("build-launcher", "Build the universal macOS launcher").dependOn(&install.step);
     b.getInstallStep().dependOn(&install.step);

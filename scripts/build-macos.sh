@@ -8,15 +8,19 @@ set -euo pipefail
 app=$1
 bin="$app/Contents/MacOS"
 resources="$app/Contents/Resources"
+frameworks="$app/Contents/Frameworks"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-mkdir -p "$bin" "$resources" "$work/AppIcon.iconset"
+mkdir -p "$bin" "$resources" "$frameworks" "$work/AppIcon.iconset"
 
 version=$(tr -d '[:space:]' < VERSION)
 sed "s/@VERSION@/$version/g" packaging/macos/Info.plist > "$app/Contents/Info.plist"
 cp -R packaging/macos/*.lproj "$resources/"
 cp LICENSE "$resources/"
 cp -R "$7" "$resources/licenses"
+cp "$8" "$frameworks/libMoltenVK.dylib"
+cp "$9" "$resources/licenses/MoltenVK.txt"
+lipo "$frameworks/libMoltenVK.dylib" -verify_arch x86_64 arm64
 plutil -lint -s "$app/Contents/Info.plist" "$resources"/*.lproj/Localizable.strings
 
 for size in 16 32 128 256 512; do
@@ -44,6 +48,8 @@ lipo -create "$work/x86_64" "$work/arm64" -output "$bin/PS5PCEM"
 for name in pkgextractor zar-info PS5PCEM; do
     lipo "$bin/$name" -verify_arch x86_64 arm64
 done
+# The pinned distribution already carries ad hoc signatures for both slices.
+codesign --verify --strict --all-architectures "$frameworks/libMoltenVK.dylib"
 codesign --force --sign - "$bin/pkgextractor"
 codesign --force --sign - "$bin/zar-info"
 codesign --force --sign - "$bin/game-run"

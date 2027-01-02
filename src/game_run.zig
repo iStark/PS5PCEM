@@ -51,6 +51,7 @@ const usage =
     \\read-only without extracting; --app0 also accepts one, with the
     \\archive-relative executable as the last argument. Direct execution requires x86-64 (experimental on macOS).
     \\PS5_GRAPHICS_API=vulkan|d3d12 selects the renderer. D3D12 is experimental and Windows-only.
+    \\PS5_MAC_VIDEO_ONLY=1 disables MoltenVK while keeping launcher VideoOut active.
     \\PS5_FPS_LIMIT=30|60|120|0 caps completed flips; 0 or unset leaves them uncapped.
     \\PS5_GAME_PATCHES=auto|off|astro-bot-1080p selects verified in-memory game patches.
     \\Auto enables ASTRO BOT 1080p only for the known PPSA21564 1.018 executable at 1080p output.
@@ -262,6 +263,10 @@ fn reportUnresolvedImport(context: ?*anyopaque, diagnostic: runtime.module_graph
     }) catch {};
 }
 
+fn presentMacFrame(_: ?*anyopaque, frame: vulkan.PresentedFrame) bool {
+    return @import("macos/scanout.zig").presentRgba(frame.width, frame.height, frame.row_pitch_bytes, frame.pixels);
+}
+
 fn resolveVideoOutBuffer(_: ?*anyopaque, flip: gpu.state.Flip) ?vulkan.DisplayBuffer {
     const registration = runtime.firmware.video_out.resolveFlip(flip) orelse return null;
     return .{
@@ -466,8 +471,8 @@ fn run(init: std.process.Init) !bool {
     else
         (if (isArchivePath(executable_path) and !isDirectoryPath(io, executable_path)) executable_path else null);
     const archive_executable: []const u8 = if (has_app0_override) args[3] else "eboot.bin";
-    const mac_cpu = builtin.os.tag == .macos and builtin.cpu.arch == .x86_64;
-    const selected_api = if (mac_cpu) graphics_api.default else if (init.minimal.environ.getAlloc(allocator, graphics_api.environment_name)) |value| api: {
+    const mac_runner = builtin.os.tag == .macos and builtin.cpu.arch == .x86_64;
+    const selected_api = if (init.minimal.environ.getAlloc(allocator, graphics_api.environment_name)) |value| api: {
         defer allocator.free(value);
         break :api graphics_api.Api.parse(value) orelse {
             try stderr.print("Invalid {s}='{s}'; expected vulkan or d3d12\n", .{ graphics_api.environment_name, value });
@@ -475,7 +480,7 @@ fn run(init: std.process.Init) !bool {
             return false;
         };
     } else |_| graphics_api.default;
-    if (!mac_cpu and !selected_api.supportsPlatform(builtin.os.tag)) {
+    if (!selected_api.supportsPlatform(builtin.os.tag)) {
         try stderr.print("{s} is unavailable on {s}; select Vulkan\n", .{ selected_api.label(), @tagName(builtin.os.tag) });
         try stderr.flush();
         return false;
@@ -539,8 +544,8 @@ fn run(init: std.process.Init) !bool {
     } else {
         try out.writeAll("  Frame limit  none\n");
     }
-    if (mac_cpu) {
-        try out.writeAll("  Experimental macOS x86-64 CPU bridge, no GPU renderer\n");
+    if (mac_runner) {
+        try out.writeAll("  Experimental macOS x86-64 CPU bridge\n");
     } else {
         try out.print("  Renderer  {s}{s}\n", .{ selected_api.label(), if (selected_api == .d3d12) " (experimental; incomplete guest graphics support)" else "" });
     }
@@ -920,8 +925,8 @@ fn run(init: std.process.Init) !bool {
         emu.disableCpuDispatcher();
         runtime.firmware.libs.videodec2.attachVideoFrameSink(null);
         runtime.firmware.libs.agc_submit.attachBackend(null);
-        if (!mac_cpu) {
-            if (renderer_initialized) renderer.deinit();
+        if (renderer_initialized) renderer.deinit();
+        if (!mac_runner) {
             if (directx_renderer) |*directx| directx.deinit();
             if (window_initialized) host_window.deinit();
         }
@@ -1292,12 +1297,13 @@ fn run(init: std.process.Init) !bool {
         defer allocator.free(text);
         break :parse @min(std.fmt.parseInt(u64, text, 10) catch default_retirement_slack_mib, 1024);
     } else |_| default_retirement_slack_mib) * 1024 * 1024;
-    // Linux presents to an X11 window through VK_KHR_xlib_surface.
-    const mac_display = mac_cpu and !force_headless and
+    // The launcher owns the macOS window in a separate process. The runner
+    // renders offscreen and sends completed RGBA frames over the VideoOut socket.
+    const mac_display = mac_runner and !force_headless and
         (init.minimal.environ.containsUnempty(allocator, "PS5_MAC_VIDEO") catch false);
-    if (mac_cpu) {
-        if (mac_display) @import("macos/scanout.zig").attach(&emu.address_space.?);
-    } else if (selected_api == .d3d12) {
+    const mac_video_only = mac_runner and
+        (init.minimal.environ.containsUnempty(allocator, "PS5_MAC_VIDEO_ONLY") catch false);
+    if (!mac_runner and selected_api == .d3d12) {
         if (enable_gpu_page_tracker) emu.address_space.?.enableGpuMemoryTracking();
         directx_renderer = try d3d12.Renderer.init(allocator, .{
             .context = &emu.address_space.?,
@@ -1368,17 +1374,19 @@ fn run(init: std.process.Init) !bool {
         runtime.firmware.libs.agc_submit.attachBackend(directx.dcbBackend());
         try out.print("  DirectX 12  {s}\n", .{directx.device.info.name()});
         try out.flush();
-    } else if ((builtin.os.tag == .windows or builtin.os.tag == .linux) and !force_headless) live_gpu: {
-        host_window.init(output_mode.width(), output_mode.height()) catch |err| {
-            try stderr.print("live Vulkan window unavailable: {s}; continuing headless\n", .{@errorName(err)});
-            try stderr.flush();
-            break :live_gpu;
-        };
-        window_initialized = true;
-        const native = host_window.nativeHandle() orelse {
-            try stderr.writeAll("live Vulkan window returned no native handle; continuing headless\n");
-            try stderr.flush();
-            break :live_gpu;
+    } else if (!force_headless and !mac_video_only) live_gpu: {
+        const native: ?window.NativeHandle = if (mac_runner) null else handle: {
+            host_window.init(output_mode.width(), output_mode.height()) catch |err| {
+                try stderr.print("live Vulkan window unavailable: {s}; continuing headless\n", .{@errorName(err)});
+                try stderr.flush();
+                break :live_gpu;
+            };
+            window_initialized = true;
+            break :handle host_window.nativeHandle() orelse {
+                try stderr.writeAll("live Vulkan window returned no native handle; continuing headless\n");
+                try stderr.flush();
+                break :live_gpu;
+            };
         };
         renderer = vulkan.Renderer.init(allocator, .{
             .enable_validation = enable_vulkan_validation,
@@ -1440,23 +1448,28 @@ fn run(init: std.process.Init) !bool {
             .storage_buffer_cache_budget_bytes = storage_buffer_cache_mib * 1024 * 1024,
             .storage_buffer_cache_entries = storage_buffer_cache_entries,
             .enable_host_import = enable_host_import,
-            .native_window = .{
-                .instance = native.instance,
-                .window = native.window,
-                .width = native.width,
-                .height = native.height,
-            },
+            .native_window = if (native) |handle| .{
+                .instance = handle.instance,
+                .window = handle.window,
+                .width = handle.width,
+                .height = handle.height,
+            } else null,
         }) catch |err| {
-            try stderr.print("live Vulkan renderer unavailable: {s}; continuing headless\n", .{@errorName(err)});
+            try stderr.print("Vulkan renderer unavailable: {s}\n", .{@errorName(err)});
             try stderr.flush();
-            host_window.deinit();
-            window_initialized = false;
+            if (window_initialized) {
+                host_window.deinit();
+                window_initialized = false;
+            }
             break :live_gpu;
         };
         renderer_initialized = true;
-        const presentation_sink = renderer.windowPresentationSink();
-        renderer.setPresentationSink(presentation_sink);
-        if (show_fps) renderer.setFrameRateSink(.{
+        if (mac_runner) {
+            if (mac_display) renderer.setPresentationSink(.{ .context = null, .present = presentMacFrame });
+        } else {
+            renderer.setPresentationSink(renderer.windowPresentationSink());
+        }
+        if (!mac_runner and show_fps) renderer.setFrameRateSink(.{
             .context = &host_window,
             .update = updateHostWindowFps,
         });
@@ -1518,11 +1531,11 @@ fn run(init: std.process.Init) !bool {
             .finish = video_sink.finish,
             .presented = video_sink.presented,
         });
-        try out.print("  Vulkan  {s} ({d}x{d} VideoOut window)\n", .{
-            renderer.device_info.name(),
-            native.width,
-            native.height,
-        });
+        if (native) |handle| {
+            try out.print("  Vulkan  {s} ({d}x{d} VideoOut window)\n", .{ renderer.device_info.name(), handle.width, handle.height });
+        } else {
+            try out.print("  Vulkan via MoltenVK  {s} ({s})\n", .{ renderer.device_info.name(), if (mac_display) "SwiftUI VideoOut" else "offscreen" });
+        }
         try out.print("  scanout channel order uses the registered buffer set\n", .{});
         try out.print("  pipeline compiler worker limit={d} adaptive={any} warmup={s}\n", .{ pipeline_compiler_workers, adaptive_compiler_workers, compute_warmup_directory orelse "disabled" });
         try out.print("  command processors={d}, bounded lookahead={d} per queue\n", .{ if (parallel_commands) @as(u8, 2) else 0, gpu.command_workers.command_lookahead_limit });
@@ -1552,6 +1565,11 @@ fn run(init: std.process.Init) !bool {
                 graphics_translation_cache_mib,
             },
         );
+    }
+
+    if (mac_display and !renderer_initialized) {
+        @import("macos/scanout.zig").attach(&emu.address_space.?);
+        try out.writeAll("  VideoOut only (GPU rendering disabled)\n");
     }
 
     try emu.enableNativeCpuDispatcher(io);
@@ -1726,7 +1744,7 @@ fn run(init: std.process.Init) !bool {
     }
     if (mac_display and has_non_audio_thread) {
         while (emu.liveGuestThreadCount() != 0) try io.sleep(.fromMilliseconds(10), .awake);
-    } else if (!mac_cpu and (renderer_initialized or directx_renderer != null) and window_initialized and live_threads != 0 and has_non_audio_thread) {
+    } else if (!mac_runner and (renderer_initialized or directx_renderer != null) and window_initialized and live_threads != 0 and has_non_audio_thread) {
         while (host_window.isOpen() and emu.liveGuestThreadCount() != 0) {
             try io.sleep(.fromMilliseconds(10), .awake);
         }

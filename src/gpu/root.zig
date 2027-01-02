@@ -28,6 +28,7 @@ pub const shader_analysis = @import("shader_analysis.zig");
 pub const frame_timing = @import("frame_timing.zig");
 pub const tessellation = @import("tessellation.zig");
 pub const tiling = @import("tiling.zig");
+pub const scanout = @import("scanout.zig");
 pub const parallel_copy = @import("parallel_copy.zig");
 pub const executor = @import("executor.zig");
 pub const scheduler = @import("scheduler.zig");

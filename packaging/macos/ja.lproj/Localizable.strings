@@ -16,13 +16,12 @@
 "Clear search" = "検索をクリア";
 "Data folder" = "データフォルダ";
 "Drop a game folder with eboot.bin or a ZAR archive here." = "eboot.bin を含むゲームフォルダか ZAR アーカイブをここにドロップしてください。";
-"Experimental CPU support. GPU rendering is unavailable. Only run trusted games." = "CPU 対応は実験段階です。GPU 描画には未対応です。信頼できるゲームのみ起動してください。";
+"Experimental CPU and GPU support. Only run trusted games." = "CPU と GPU のサポートは試験段階です。信頼できるゲームのみ実行してください。";
 "Extract" = "展開";
 "Extract archive…" = "アーカイブを展開…";
 "Extracting…" = "展開中…";
 "FPS limit" = "FPS 上限";
 "Favorites" = "お気に入り";
-"GPU rendering is unavailable. The screen may stay black." = "GPU 描画には未対応のため、画面が黒いままになることがあります。";
 "Game runner" = "ゲーム実行環境";
 "Go to library" = "ライブラリへ";
 "Graphics" = "画質";
@@ -49,6 +48,7 @@
 "Settings…" = "設定…";
 "Show FPS" = "FPS を表示";
 "Show in Finder" = "Finder に表示";
+"Some games may show a black screen." = "ゲームによっては画面が黒いままになることがあります。";
 "Sound" = "サウンド";
 "Speed" = "速度";
 "Stop" = "停止";
@@ -57,6 +57,7 @@
 "This path already exists. Choose a new folder name." = "このパスは既に存在します。別のフォルダ名を選択してください。";
 "Unavailable" = "利用不可";
 "Unlimited" = "無制限";
+"Use MoltenVK (experimental)" = "MoltenVK を使用（試験的）";
 "Use built-in runner" = "内蔵の実行環境を使用";
 "Use the star on a game to keep it here." = "ゲームの星を押すとここに追加されます。";
 "View" = "表示";

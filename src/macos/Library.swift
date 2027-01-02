@@ -129,6 +129,12 @@ struct LaunchOptions: Codable {
     var speed = true
     var sound = true
     var showFPS = false
+    // Older launchOptions records have no renderer preference.
+    var videoOnly: Bool?
+    var useMoltenVK: Bool {
+        get { videoOnly != true }
+        set { videoOnly = !newValue }
+    }
 
     func executable(in bin: URL) -> URL {
         runner.isEmpty ? bin.appendingPathComponent("game-run") : URL(fileURLWithPath: runner)
@@ -143,6 +149,9 @@ struct LaunchOptions: Codable {
         guard canLaunch(in: bin), let arguments = game.arguments, let executable = game.executable,
               Game.regularFile(executable) else { throw CocoaError(.fileNoSuchFile) }
         var env = ProcessInfo.processInfo.environment
+        if runner.isEmpty {
+            env["PS5_MAC_VIDEO_ONLY"] = useMoltenVK ? nil : "1"
+        }
         env["PS5_AUDIO_DISABLED"] = sound ? nil : "1"
         env["PS5_SHOW_FPS"] = showFPS ? "1" : nil
         env["PS5_FPS_LIMIT"] = String(fps)

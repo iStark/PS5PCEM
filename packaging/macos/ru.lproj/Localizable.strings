@@ -16,13 +16,12 @@
 "Clear search" = "Очистить поиск";
 "Data folder" = "Папка данных";
 "Drop a game folder with eboot.bin or a ZAR archive here." = "Перетащите сюда папку игры с файлом eboot.bin или архив ZAR.";
-"Experimental CPU support. GPU rendering is unavailable. Only run trusted games." = "Поддержка процессора пока экспериментальная. Отрисовка на GPU недоступна. Запускайте игры только из доверенных источников.";
+"Experimental CPU and GPU support. Only run trusted games." = "Поддержка CPU и GPU экспериментальная. Запускайте игры только из доверенных источников.";
 "Extract" = "Распаковать";
 "Extract archive…" = "Распаковать…";
 "Extracting…" = "Распаковка…";
 "FPS limit" = "Ограничение FPS";
 "Favorites" = "Избранное";
-"GPU rendering is unavailable. The screen may stay black." = "Отрисовка на GPU пока недоступна. Экран может остаться чёрным.";
 "Game runner" = "Запуск игр";
 "Go to library" = "Перейти в библиотеку";
 "Graphics" = "Графика";
@@ -49,6 +48,7 @@
 "Settings…" = "Настройки…";
 "Show FPS" = "Показывать FPS";
 "Show in Finder" = "Показать в Finder";
+"Some games may show a black screen." = "В некоторых играх экран может остаться чёрным.";
 "Sound" = "Звук";
 "Speed" = "Скорость";
 "Stop" = "Остановить";
@@ -57,6 +57,7 @@
 "This path already exists. Choose a new folder name." = "Этот путь уже занят. Выберите другое имя папки.";
 "Unavailable" = "Недоступно";
 "Unlimited" = "Без ограничений";
+"Use MoltenVK (experimental)" = "Использовать MoltenVK (экспериментально)";
 "Use built-in runner" = "Использовать встроенный game-run";
 "Use the star on a game to keep it here." = "Нажмите звёздочку рядом с игрой, чтобы добавить её в избранное.";
 "View" = "Вид";

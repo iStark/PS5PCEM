@@ -16,13 +16,12 @@
 "Clear search" = "검색 지우기";
 "Data folder" = "데이터 폴더";
 "Drop a game folder with eboot.bin or a ZAR archive here." = "eboot.bin이 포함된 게임 폴더나 ZAR 파일을 여기에 놓으세요.";
-"Experimental CPU support. GPU rendering is unavailable. Only run trusted games." = "CPU 지원은 실험 단계입니다. GPU 렌더링은 지원하지 않습니다. 신뢰할 수 있는 게임만 실행하세요.";
+"Experimental CPU and GPU support. Only run trusted games." = "CPU와 GPU 지원은 실험 단계입니다. 신뢰할 수 있는 게임만 실행하세요.";
 "Extract" = "압축 풀기";
 "Extract archive…" = "압축 풀기…";
 "Extracting…" = "압축 푸는 중…";
 "FPS limit" = "FPS 제한";
 "Favorites" = "즐겨찾기";
-"GPU rendering is unavailable. The screen may stay black." = "GPU 렌더링을 지원하지 않아 화면이 계속 검게 보일 수 있습니다.";
 "Game runner" = "게임 실행 프로그램";
 "Go to library" = "라이브러리로 이동";
 "Graphics" = "그래픽";
@@ -49,6 +48,7 @@
 "Settings…" = "설정…";
 "Show FPS" = "FPS 표시";
 "Show in Finder" = "Finder에서 보기";
+"Some games may show a black screen." = "일부 게임에서는 화면이 계속 검게 보일 수 있습니다.";
 "Sound" = "사운드";
 "Speed" = "속도";
 "Stop" = "중지";
@@ -57,6 +57,7 @@
 "This path already exists. Choose a new folder name." = "이미 존재하는 경로입니다. 다른 폴더 이름을 선택하세요.";
 "Unavailable" = "사용 불가";
 "Unlimited" = "무제한";
+"Use MoltenVK (experimental)" = "MoltenVK 사용(실험적)";
 "Use built-in runner" = "내장 실행 프로그램 사용";
 "Use the star on a game to keep it here." = "게임의 별표를 눌러 여기에 추가하세요.";
 "View" = "보기";

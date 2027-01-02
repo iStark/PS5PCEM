@@ -16,13 +16,12 @@
 "Clear search" = "Aramayı temizle";
 "Data folder" = "Veri klasörü";
 "Drop a game folder with eboot.bin or a ZAR archive here." = "eboot.bin içeren oyun klasörünü veya ZAR arşivini buraya bırakın.";
-"Experimental CPU support. GPU rendering is unavailable. Only run trusted games." = "Deneysel CPU desteği. GPU ile işleme kullanılamıyor. Yalnızca güvendiğiniz oyunları çalıştırın.";
+"Experimental CPU and GPU support. Only run trusted games." = "CPU ve GPU desteği deneyseldir. Yalnızca güvendiğiniz oyunları çalıştırın.";
 "Extract" = "Çıkar";
 "Extract archive…" = "Arşivi çıkar…";
 "Extracting…" = "Çıkarılıyor…";
 "FPS limit" = "FPS sınırı";
 "Favorites" = "Favoriler";
-"GPU rendering is unavailable. The screen may stay black." = "GPU ile görüntü oluşturma desteklenmiyor. Ekran siyah kalabilir.";
 "Game runner" = "Oyun çalıştırıcı";
 "Go to library" = "Kütüphaneye git";
 "Graphics" = "Grafik";
@@ -49,6 +48,7 @@
 "Settings…" = "Ayarlar…";
 "Show FPS" = "FPS göster";
 "Show in Finder" = "Finder’da göster";
+"Some games may show a black screen." = "Bazı oyunlarda ekran siyah kalabilir.";
 "Sound" = "Ses";
 "Speed" = "Hız";
 "Stop" = "Durdur";
@@ -57,6 +57,7 @@
 "This path already exists. Choose a new folder name." = "Bu yol zaten var. Yeni bir klasör adı seçin.";
 "Unavailable" = "Kullanılamıyor";
 "Unlimited" = "Sınırsız";
+"Use MoltenVK (experimental)" = "MoltenVK kullan (deneysel)";
 "Use built-in runner" = "Yerleşik çalıştırıcıyı kullan";
 "Use the star on a game to keep it here." = "Buraya eklemek için oyunun yıldızına tıklayın.";
 "View" = "Görünüm";

@@ -25,7 +25,7 @@ pub const Api = enum {
 
     pub fn supportsPlatform(self: Api, os: std.Target.Os.Tag) bool {
         return switch (self) {
-            .vulkan => os == .windows or os == .linux,
+            .vulkan => os == .windows or os == .linux or os == .macos,
             .d3d12 => os == .windows,
         };
     }
@@ -46,6 +46,8 @@ test "graphics API persistence keeps stable names and platform restrictions" {
     try std.testing.expectEqual(Api.d3d12, Api.parse(" DX12 \n").?);
     try std.testing.expectEqual(null, Api.parse("directx11"));
     try std.testing.expectEqual(null, Api.parse(""));
+    try std.testing.expect(Api.vulkan.supportsPlatform(.macos));
+    try std.testing.expect(!Api.d3d12.supportsPlatform(.macos));
     try std.testing.expect(Api.vulkan.supportsPlatform(.linux));
     try std.testing.expect(!Api.d3d12.supportsPlatform(.linux));
     try std.testing.expect(Api.d3d12.supportsPlatform(.windows));

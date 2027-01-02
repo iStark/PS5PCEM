@@ -16,13 +16,12 @@
 "Clear search" = "खोज साफ़ करें";
 "Data folder" = "डेटा फ़ोल्डर";
 "Drop a game folder with eboot.bin or a ZAR archive here." = "eboot.bin वाला गेम फ़ोल्डर या ZAR आर्काइव यहाँ छोड़ें।";
-"Experimental CPU support. GPU rendering is unavailable. Only run trusted games." = "CPU समर्थन प्रयोगात्मक है। GPU रेंडरिंग उपलब्ध नहीं है। केवल विश्वसनीय गेम चलाएँ।";
+"Experimental CPU and GPU support. Only run trusted games." = "CPU और GPU का समर्थन प्रायोगिक है। केवल भरोसेमंद गेम चलाएँ।";
 "Extract" = "निकालें";
 "Extract archive…" = "आर्काइव निकालें…";
 "Extracting…" = "निकाला जा रहा है…";
 "FPS limit" = "FPS सीमा";
 "Favorites" = "पसंदीदा";
-"GPU rendering is unavailable. The screen may stay black." = "GPU रेंडरिंग उपलब्ध नहीं है। स्क्रीन काली रह सकती है।";
 "Game runner" = "गेम रनर";
 "Go to library" = "लाइब्रेरी खोलें";
 "Graphics" = "ग्राफ़िक्स";
@@ -49,6 +48,7 @@
 "Settings…" = "सेटिंग्स…";
 "Show FPS" = "FPS दिखाएँ";
 "Show in Finder" = "Finder में दिखाएँ";
+"Some games may show a black screen." = "कुछ गेम में स्क्रीन काली रह सकती है।";
 "Sound" = "ध्वनि";
 "Speed" = "गति";
 "Stop" = "रोकें";
@@ -57,6 +57,7 @@
 "This path already exists. Choose a new folder name." = "यह पथ पहले से मौजूद है। नया फ़ोल्डर नाम चुनें।";
 "Unavailable" = "अनुपलब्ध";
 "Unlimited" = "असीमित";
+"Use MoltenVK (experimental)" = "MoltenVK का उपयोग करें (प्रायोगिक)";
 "Use built-in runner" = "बिल्ट-इन रनर इस्तेमाल करें";
 "Use the star on a game to keep it here." = "गेम को यहाँ जोड़ने के लिए उसके तारे पर क्लिक करें।";
 "View" = "दृश्य";

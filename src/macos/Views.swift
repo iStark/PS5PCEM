@@ -230,7 +230,7 @@ struct LauncherView: View {
                 }
                 Spacer()
                 if model.gameVideo != nil && !model.threadFailed {
-                    Label(model.text("GPU rendering is unavailable. The screen may stay black."), systemImage: "info.circle")
+                    Label(model.text("Some games may show a black screen."), systemImage: "info.circle")
                         .font(.caption).foregroundStyle(muted)
                         .frame(maxWidth: 250, alignment: .leading)
                         .fixedSize(horizontal: false, vertical: true)
@@ -280,7 +280,7 @@ struct LauncherView: View {
                     }.disabled(model.scanning)
                 }
                 Section(model.text("Game runner")) {
-                    Text(model.text("Experimental CPU support. GPU rendering is unavailable. Only run trusted games."))
+                    Text(model.text("Experimental CPU and GPU support. Only run trusted games."))
                         .foregroundStyle(muted).fixedSize(horizontal: false, vertical: true)
                     #if arch(arm64)
                     Text(model.text("The built-in runner requires Rosetta on Apple Silicon."))
@@ -301,6 +301,9 @@ struct LauncherView: View {
                     }
                 }
                 Section(model.text("Launch options")) {
+                    if model.options.runner.isEmpty {
+                        Toggle(model.text("Use MoltenVK (experimental)"), isOn: $model.options.useMoltenVK)
+                    }
                     Picker(model.text("Resolution"), selection: $model.options.resolution) {
                         ForEach([1080, 1440, 2160, 4320], id: \.self) { Text("\($0.description)p").tag($0) }
                     }

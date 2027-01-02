@@ -35,8 +35,10 @@ The Zig tools cross-compile to Windows, Linux, and macOS. The
 Tools. Its SwiftUI front end and Zig archive tools run natively on both
 Intel and Apple Silicon. The bundled x86-64 runner uses Rosetta on Apple
 Silicon. Darwin handles common FS-relative TLS accesses in the guest fault
-handler. The launcher displays CPU-written VideoOut buffers over a local
-socket. GPU rendering on macOS is still unsupported.
+handler. The runner loads MoltenVK directly and uses the shared Vulkan
+renderer without a window surface. A presentation callback sends RGBA8
+frames to SwiftUI over a local socket. The launcher also accepts CPU-written
+VideoOut frames when Vulkan is disabled or initialization fails.
 
 The repository includes these command-line tools and hardware probes:
 

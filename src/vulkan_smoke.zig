@@ -6800,6 +6800,9 @@ fn runFragmentCoverageProbe(allocator: std.mem.Allocator) !void {
         var renderer = try vulkan.Renderer.init(allocator, .{});
         defer renderer.deinit();
         var guest = GuestMemory{};
+        // The guest depth plane starts at the far value for LESS. An all-zero
+        // plane is a real near-depth clear, even with general depth upload off.
+        for (0..64 * 64) |i| guest.word(0x8000 + i * 4, @bitCast(@as(f32, 1)));
         const vertex = [_]u32{
             vop1(6, 1, 261), vop1(1, 2, 255),  0x3f80_0000,      vop2(4, 3, 1, 2),
             vop1(1, 4, 255), 0x3f40_0000,      vop2(8, 5, 3, 4), vop2(8, 6, 3, 3),
@@ -7610,6 +7613,10 @@ noinline fn runFullscreenOrientationCase(allocator: std.mem.Allocator, indexed: 
     defer allocator.destroy(renderer);
     renderer.* = try vulkan.Renderer.init(allocator, .{});
     defer renderer.deinit();
+    try checkFullscreenDraw(allocator, renderer, indexed);
+}
+
+fn checkFullscreenDraw(allocator: std.mem.Allocator, renderer: *vulkan.Renderer, indexed: bool) !void {
     var guest = GuestMemory{};
     // Procedural triangle: POS.y = 2*y-1, PARAM0.y = (1-y)*scale+bias.
     // A negative viewport therefore does not imply flipped texture rows.
@@ -15124,6 +15131,15 @@ fn runNativeLsHsProbe(allocator: std.mem.Allocator, triangles: bool) !void {
 pub fn main(init: std.process.Init) !void {
     const allocator = init.arena.allocator();
     const args = try init.minimal.args.toSlice(allocator);
+    if (args.len == 2 and std.mem.eql(u8, args[1], "--basic")) {
+        const integrated = init.minimal.environ.containsUnempty(allocator, "PS5_VULKAN_PREFER_INTEGRATED") catch false;
+        var renderer = try vulkan.Renderer.init(allocator, .{ .prefer_integrated_gpu = integrated });
+        defer renderer.deinit();
+        const report = try renderer.smokeTest();
+        try checkFullscreenDraw(allocator, &renderer, false);
+        std.debug.print("Vulkan on {s}: dispatches={d}, bytes verified={d}, textured triangle passed\n", .{ renderer.device_info.name(), report.compute_dispatches, report.bytes_copied });
+        return;
+    }
     if (args.len == 2 and std.mem.eql(u8, args[1], "--relative-moves")) {
         try @import("relative_move_probe.zig").run(allocator, GuestMemory);
         return;

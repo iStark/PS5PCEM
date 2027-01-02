@@ -16,13 +16,12 @@
 "Clear search" = "Limpar pesquisa";
 "Data folder" = "Pasta de dados";
 "Drop a game folder with eboot.bin or a ZAR archive here." = "Arraste para cá uma pasta com eboot.bin ou um arquivo ZAR.";
-"Experimental CPU support. GPU rendering is unavailable. Only run trusted games." = "Suporte experimental à CPU. Renderização por GPU indisponível. Execute apenas jogos confiáveis.";
+"Experimental CPU and GPU support. Only run trusted games." = "Suporte experimental à CPU e à GPU. Execute apenas jogos confiáveis.";
 "Extract" = "Extrair";
 "Extract archive…" = "Extrair arquivo…";
 "Extracting…" = "Extraindo…";
 "FPS limit" = "Limite de FPS";
 "Favorites" = "Favoritos";
-"GPU rendering is unavailable. The screen may stay black." = "A renderização por GPU não está disponível. A tela pode permanecer preta.";
 "Game runner" = "Execução de jogos";
 "Go to library" = "Ir à biblioteca";
 "Graphics" = "Gráficos";
@@ -49,6 +48,7 @@
 "Settings…" = "Configurações…";
 "Show FPS" = "Mostrar FPS";
 "Show in Finder" = "Mostrar no Finder";
+"Some games may show a black screen." = "A tela pode ficar preta em alguns jogos.";
 "Sound" = "Som";
 "Speed" = "Velocidade";
 "Stop" = "Parar";
@@ -57,6 +57,7 @@
 "This path already exists. Choose a new folder name." = "Este caminho já existe. Escolha outro nome de pasta.";
 "Unavailable" = "Indisponível";
 "Unlimited" = "Ilimitado";
+"Use MoltenVK (experimental)" = "Usar MoltenVK (experimental)";
 "Use built-in runner" = "Usar executável integrado";
 "Use the star on a game to keep it here." = "Clique na estrela de um jogo para adicioná-lo aqui.";
 "View" = "Visualização";

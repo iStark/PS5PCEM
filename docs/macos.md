@@ -26,9 +26,43 @@ zig build package-macos     # zig-out/PS5PCEM-<version>-macos-universal.zip
 ```
 
 The build combines the two launcher and archive tool slices with `lipo`,
-embeds the runner and applies an ad hoc signature. The ZIP is a local development
+embeds the runner and applies an ad hoc signature. Zig fetches the pinned
+[MoltenVK 1.4.2 macOS package](https://github.com/KhronosGroup/MoltenVK/releases/tag/v1.4.2)
+on the first Mac build. The app includes the universal dylib in
+`Contents/Frameworks` and its license in `Contents/Resources/licenses`.
+Standalone tools load the same dylib from `zig-out/lib`. No Vulkan SDK
+installation is required. The ZIP is a local development
 build without Developer ID signing or Apple notarization. Copy the app
 to Applications or open it directly from the build directory.
+
+## Graphics
+
+The built-in runner enables **Settings → Launch options → Use MoltenVK
+(experimental)** by default. It runs the shared Vulkan draw and compute
+paths on Metal. The runner renders offscreen and reads frames back to
+memory for the SwiftUI window. This extra copy can be expensive at 4K.
+Shader support and performance vary by GPU. Some games may still display
+a black screen.
+
+The log records `Vulkan via MoltenVK` and the selected GPU. If initialization
+fails, the runner logs the error and falls back to displaying guest-written
+SDR VideoOut buffers. Disable the toggle to test that path directly. For
+command-line diagnostics, `PS5_MAC_VIDEO_ONLY=1` skips GPU initialization
+and `PS5_HEADLESS=1` disables both GPU rendering and the launcher display.
+
+Run these checks without a game on a Metal-capable Mac.
+
+```sh
+zig build vulkan-smoke -- --basic       # Compute, readback and a textured triangle
+zig build vulkan-smoke -- --copy-data   # Translated shaders with multiple buffers
+zig build vulkan-smoke -- --fragment-coverage
+PS5_VULKAN_PREFER_INTEGRATED=1 zig build vulkan-smoke -- --basic
+```
+
+The probe builds for the selected host architecture. On Apple Silicon the
+bundled x86-64 runner uses the Intel slice of MoltenVK through Rosetta.
+`zig build test-launcher` checks both renderer settings in that runner and
+verifies the received pixels.
 
 ## Library
 
@@ -62,11 +96,8 @@ Clear the override to restore the bundled runner.
 The runner loads decrypted executables and their modules, dispatches guest
 threads and handles common thread-local memory accesses on macOS. It also
 emulates register forms of the Intel SHA-1 instructions when the host
-processor lacks them. The launcher can display guest-written SDR VideoOut
-buffers. The runner sends RGBA frames over a private socket, with the original output streams going
-to the log. This path does not execute GPU draw or compute commands.
-Games that depend on GPU rendering can submit a black frame and continue
-running without a visible menu. Use **Stop** to return to the library.
+processor lacks them. The runner sends RGBA frames over a private socket
+and writes diagnostics to the log. Use **Stop** to return to the library.
 The game window forwards WASD for the left stick, the arrow keys for the
 directional pad, Space for Cross, E for Circle, F for Square, Q for Triangle
 and Return for Options. Switching windows releases held keys. Audio, physical

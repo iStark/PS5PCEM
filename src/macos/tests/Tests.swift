@@ -25,9 +25,13 @@ struct LauncherTests {
         let home = root.appendingPathComponent("App data")
         let model = Launcher(bin: bin, home: home, store: store)
         precondition(model.games.isEmpty && model.canLaunch && model.options.runner.isEmpty && model.language == .english)
+        let frameworks = bin.deletingLastPathComponent().appendingPathComponent("Frameworks")
+        precondition(files.fileExists(atPath: frameworks.appendingPathComponent("libMoltenVK.dylib").path))
+        precondition(model.options.useMoltenVK)
         let keys = Set(LauncherLanguage.russian.translations(in: bin).keys)
         precondition(keys.contains("Language") && keys.contains("Launch") && LauncherLanguage.allCases.count == 12)
-        precondition(keys.contains("GPU rendering is unavailable. The screen may stay black."))
+        precondition(keys.contains("Some games may show a black screen."))
+        precondition(keys.contains("Use MoltenVK (experimental)"))
         precondition(keys.contains("A game thread stopped unexpectedly."))
         for language in LauncherLanguage.allCases where language != .english {
             let translations = language.translations(in: bin)
@@ -109,24 +113,37 @@ struct LauncherTests {
 
         // Drain the final frame directly. The app dismisses its game view
         // when this short-lived guest exits, even before a UI redraw.
-        let video = try VideoStream()
-        let child = try model.options.process(for: extracted, home: home, bin: bin)
-        child.standardInput = video.writer
-        child.standardOutput = FileHandle.nullDevice
-        child.environment?["PS5_MAC_VIDEO"] = "1"
-        child.environment?["PS5_HEADLESS"] = nil
-        try child.run()
-        try video.writer.close()
-        defer { if child.isRunning { child.terminate() } }
-        let frame = try video.next()
-        precondition(frame?.width == 2 && frame?.height == 1 && frame?.bytesPerRow == 8)
-        let pixels = frame?.dataProvider?.data as Data?
-        precondition(pixels == Data([255, 0, 0, 255, 0, 255, 0, 255]))
-        child.waitUntilExit()
-        precondition(child.terminationStatus == 0)
-        let eof = try video.next()
-        precondition(eof == nil)
-        video.sendKey(0)
+        for gpu in [true, false] {
+            model.options.useMoltenVK = gpu
+            let saved = try JSONDecoder().decode(LaunchOptions.self, from: store.data(forKey: "launchOptions")!)
+            precondition(saved.useMoltenVK == gpu)
+            let video = try VideoStream()
+            let child = try model.options.process(for: extracted, home: home, bin: bin)
+            precondition(child.environment?["PS5_MAC_VIDEO_ONLY"] == (gpu ? nil : "1"))
+            child.standardInput = video.writer
+            let outputLog = root.appendingPathComponent("video-\(gpu).log")
+            files.createFile(atPath: outputLog.path, contents: nil)
+            let outputFile = try FileHandle(forWritingTo: outputLog)
+            child.standardOutput = outputFile
+            child.standardError = outputFile
+            child.environment?["PS5_MAC_VIDEO"] = "1"
+            child.environment?["PS5_HEADLESS"] = nil
+            try child.run()
+            try video.writer.close()
+            defer { if child.isRunning { child.terminate() } }
+            let frame = try video.next()
+            precondition(frame?.width == 2 && frame?.height == 1 && frame?.bytesPerRow == 8)
+            let pixels = frame?.dataProvider?.data as Data?
+            precondition(pixels == Data([255, 0, 0, 255, 0, 255, 0, 255]))
+            child.waitUntilExit()
+            try outputFile.close()
+            let outputText = try String(contentsOf: outputLog, encoding: .utf8)
+            precondition(child.terminationStatus == 0, outputText)
+            precondition(outputText.contains(gpu ? "Vulkan via MoltenVK" : "VideoOut only"), outputText)
+            let eof = try video.next()
+            precondition(eof == nil)
+            video.sendKey(0)
+        }
 
         let invalidVideo = try VideoStream()
         try invalidVideo.writer.write(contentsOf: Data(repeating: 255, count: 8))
