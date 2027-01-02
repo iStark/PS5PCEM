@@ -2,7 +2,7 @@
   <img src="assets/branding/ps5pcem-icon-256.png" width="148" height="148" alt="PS5PCEM application icon">
   <h1>PS5PCEM</h1>
   <p><strong>Experimental PlayStation 5 emulation and interoperability research in Zig</strong></p>
-  <p>Native guest execution · RDNA2 shader translation · Vulkan / DirectX 12 rendering · Windows / Linux launchers</p>
+  <p>Native guest execution · RDNA2 shader translation · Vulkan / DirectX 12 rendering · Windows / Linux / macOS launchers</p>
   <p>
     <a href="https://github.com/iStark/PS5PCEM/releases/tag/v0.3.7"><img src="https://img.shields.io/github/v/release/iStark/PS5PCEM?include_prereleases&style=flat-square&color=3b95ff" alt="Latest release"></a>
     <img src="https://img.shields.io/badge/platform-Windows%20%2F%20Linux%20x64-3b95ff?style=flat-square" alt="Windows / Linux x64">
@@ -28,6 +28,13 @@
 > entitled to use. See the [current compatibility status](docs/project-status.md).
 
 ## Launcher
+
+The [macOS launcher](docs/macos.md) builds as one Universal 2 app for Intel and
+Apple Silicon. It includes an experimental x86-64 runner, which requires
+Rosetta on Apple Silicon. The macOS port can display guest-written frames.
+GPU rendering remains available on Windows and Linux only.
+
+### Windows and Linux
 
 <p align="center">
   <img src="docs/images/launcher-library.png" alt="English game library with Severed Steel selected and buttons to extract PKG, ZAR and FFPFSC archives">
@@ -187,6 +194,7 @@ Games, firmware, keys, system libraries, and console software are not included.
 |---|---|
 | [Documentation index](docs/README.md) | Complete map of user and developer documentation |
 | [Building and command-line usage](docs/getting-started.md) | Zig builds, tools, packaging, CLI usage, and library integration |
+| [macOS launcher](docs/macos.md) | Build and use the universal Intel and Apple Silicon app |
 | [Project status and compatibility](docs/project-status.md) | Screenshots, measured title milestones, and current limits |
 | [Implementation status](docs/implementation-status.md) | What the emulator can do, subsystem by subsystem |
 | [Architecture](docs/README.md#architecture) | RDNA2, GPU, Vulkan, memory, loader, HLE, CPU, diagnostics, and runtime internals |

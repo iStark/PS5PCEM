@@ -33,7 +33,7 @@ pub const stack_size: usize = 4 * 1024 * 1024;
 /// Switching is only meaningful where guest and host share a stack in the first
 /// place. Elsewhere the call runs directly and this whole layer is inert.
 pub const supported = builtin.cpu.arch == .x86_64 and
-    (builtin.os.tag == .windows or builtin.os.tag == .linux);
+    (builtin.os.tag == .windows or builtin.os.tag == .linux or builtin.os.tag == .macos);
 /// Windows validates frames against the stack bounds in its thread block (GS:8
 /// and GS:16), so switching must move them too. Linux has no such bounds, and
 /// GS there points at the guest FS block (see guest_fs.zig).
@@ -233,15 +233,14 @@ comptime {
 }
 
 comptime {
-    if (supported and builtin.os.tag == .linux) asm (
+    if (supported and !windows_stack_bounds) asm (
     // The System V form of the switch above: context in rdi, target in rsi,
     // the new top in rdx and saved_stack in rcx. Linux keeps no stack bounds
     // to update, and the callee needs no shadow space. The six pushes leave
     // the same SuspendedStack layout on the original stack.
         \\.text
         \\.p2align 4
-        \\.globl ps5HleCallOnStack
-        \\ps5HleCallOnStack:
+    ++ (if (builtin.os.tag == .macos) "\n.globl _ps5HleCallOnStack\n_ps5HleCallOnStack:\n" else "\n.globl ps5HleCallOnStack\nps5HleCallOnStack:\n") ++
         \\  pushq %rbx
         \\  pushq %rbp
         \\  pushq %r12

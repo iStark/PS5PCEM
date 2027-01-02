@@ -16,7 +16,10 @@ zig build                      # build zig-out/bin/rdna2-disasm
 zig build run -- shader.bin    # build and run
 ```
 
-Cross-compilation needs no additional toolchain — Zig ships its own:
+The [macOS launcher](macos.md) uses SwiftUI and requires Apple's Command Line
+Tools on macOS. Run `zig build launcher` there to build and open the universal app.
+
+Cross-compiling the Zig tools needs no additional toolchain:
 
 ```sh
 zig build -Dtarget=x86_64-linux-gnu  -Doptimize=ReleaseFast

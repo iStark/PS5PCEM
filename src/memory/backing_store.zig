@@ -114,7 +114,7 @@ pub const SharedBacking = struct {
         var name_buffer: [96:0]u8 = undefined;
         const name = std.fmt.bufPrintZ(
             &name_buffer,
-            "/ps5pcem-direct-{d}-{x}",
+            "/ps5-{d}-{x}",
             .{ std.c.getpid(), @intFromPtr(&name_buffer) },
         ) catch return Error.CreateFailed;
 

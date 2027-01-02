@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<!-- Copyright (C) 2026 Artur Strazewicz -->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleName</key><string>PS5PCEM</string>
+    <key>CFBundleIdentifier</key><string>com.ps5pcem.launcher</string>
+    <key>CFBundleExecutable</key><string>PS5PCEM</string>
+    <key>CFBundleIconFile</key><string>PS5PCEM.icns</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+    <key>CFBundleDevelopmentRegion</key><string>en</string>
+    <key>CFBundleLocalizations</key>
+    <array>
+        <string>en</string>
+        <string>ru</string>
+        <string>de</string>
+        <string>fr</string>
+        <string>zh-Hans</string>
+        <string>es</string>
+        <string>ar</string>
+        <string>pt-BR</string>
+        <string>tr</string>
+        <string>ja</string>
+        <string>hi</string>
+        <string>ko</string>
+    </array>
+    <key>CFBundleShortVersionString</key><string>@VERSION@</string>
+    <key>CFBundleVersion</key><string>@VERSION@</string>
+    <key>LSMinimumSystemVersion</key><string>13.0</string>
+    <key>NSHighResolutionCapable</key><true/>
+    <key>NSPrincipalClass</key><string>NSApplication</string>
+</dict>
+</plist>

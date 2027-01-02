@@ -252,10 +252,39 @@ fn mapsLineCovers(line: []const u8, cursor: u64, required: HostPermission) ?Maps
     return .{ .end = stop, .allowed = allowed };
 }
 
+fn darwinRangeAccessible(address: u64, size: u64, required: HostPermission) bool {
+    if (address == 0 or size == 0) return false;
+    const end = std.math.add(u64, address, size) catch return false;
+    const task = std.c.mach_task_self();
+    var cursor = address;
+    while (cursor < end) {
+        var start = cursor;
+        var length: u64 = 0;
+        var info: std.c.vm_region_basic_info_64 = undefined;
+        var count = std.c.VM.REGION.BASIC_INFO_COUNT;
+        var object: std.c.mach_port_t = 0;
+        if (std.c.mach_vm_region(task, &start, &length, std.c.VM.REGION.BASIC_INFO_64, @ptrCast(&info), &count, &object) != 0)
+            return false;
+        if (object != 0) _ = std.c.mach_port_deallocate(task, object);
+        // Mach returns the next mapping when the queried address is a hole.
+        if (start > cursor or count == 0) return false;
+        const allowed = switch (required) {
+            .read => info.protection.READ,
+            .write => info.protection.WRITE,
+            .execute => info.protection.EXEC,
+        };
+        const next = std.math.add(u64, start, length) catch return false;
+        if (!allowed or next <= cursor) return false;
+        cursor = next;
+    }
+    return true;
+}
+
 fn hostRangeAccessible(address: u64, size: u64, required: HostPermission) bool {
     return switch (builtin.os.tag) {
         .windows => windowsRangeAccessible(address, size, required),
         .linux => linuxRangeAccessible(address, size, required),
+        .macos => darwinRangeAccessible(address, size, required),
         else => false,
     };
 }
@@ -300,7 +329,8 @@ pub const Range = struct {
 
 /// Addresses managed by the guest kernel.
 pub const system_managed = Range{
-    .start = 0x00_0004_0000,
+    // Darwin places __PAGEZERO and the main Mach-O image below 8 GiB.
+    .start = if (builtin.os.tag == .macos) 0x02_0000_0000 else 0x00_0004_0000,
     .end = 0x08_0000_0000 - page_size,
 };
 
@@ -3363,7 +3393,7 @@ fn hostUnmapBacking(address: u64, size: u64) Error!void {
 const testing = std.testing;
 
 test "guest windows match the native layout" {
-    try testing.expectEqual(@as(u64, 0x00_0004_0000), system_managed.start);
+    try testing.expectEqual(@as(u64, if (builtin.os.tag == .macos) 0x02_0000_0000 else 0x00_0004_0000), system_managed.start);
     try testing.expectEqual(@as(u64, 0x07_ffff_c000), system_managed.end);
     try testing.expectEqual(@as(u64, 0x08_0000_0000), system_reserved.start);
     try testing.expectEqual(@as(u64, 0x0f_c000_0000), system_reserved.end);

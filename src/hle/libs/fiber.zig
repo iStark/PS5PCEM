@@ -25,10 +25,10 @@ const host_stack = @import("../host_stack.zig");
 const guest_fs = @import("../guest_fs.zig");
 
 const supported = builtin.cpu.arch == .x86_64 and
-    (builtin.os.tag == .windows or builtin.os.tag == .linux);
+    (builtin.os.tag == .windows or builtin.os.tag == .linux or builtin.os.tag == .macos);
 
 /// The host fiber's start routine is called by Windows with WINAPI, and by
-/// the Linux switch trampoline with the C convention.
+/// the System V switch trampoline with the C convention.
 const entry_convention: std.builtin.CallingConvention = if (builtin.os.tag == .windows) .winapi else .c;
 
 const error_null: i32 = @bitCast(@as(u32, 0x8059_0001));
@@ -83,7 +83,7 @@ comptime {
     if (@offsetOf(Fiber, "end_signature") != 104) @compileError("SceFiber end signature offset mismatch");
 }
 
-const Host = if (builtin.os.tag == .linux) LinuxHost else struct {
+const Host = if (builtin.os.tag == .linux or builtin.os.tag == .macos) SysVHost else struct {
     const StartRoutine = *const fn (?*anyopaque) callconv(.winapi) void;
 
     extern "kernel32" fn ConvertThreadToFiberEx(
@@ -101,7 +101,7 @@ const Host = if (builtin.os.tag == .linux) LinuxHost else struct {
     extern "kernel32" fn DeleteFiber(fiber: *anyopaque) callconv(.winapi) void;
 };
 
-/// The four Windows fiber calls this file relies on, for Linux.
+/// The four Windows fiber calls this file relies on, for System V hosts.
 ///
 /// A fiber is a saved stack pointer. Switching pushes the System V callee-saved
 /// registers onto the current stack, stores the stack pointer, loads the
@@ -111,7 +111,7 @@ const Host = if (builtin.os.tag == .linux) LinuxHost else struct {
 /// fiber's stack is prepared so that the first switch to it pops into a
 /// trampoline that calls the start routine. As with Windows fibers, a fiber
 /// suspended on one thread can be resumed on another.
-const LinuxHost = struct {
+const SysVHost = struct {
     const StartRoutine = *const fn (?*anyopaque) callconv(.c) void;
     /// What Windows reserves for a fiber whose reserve size is zero.
     const default_stack_size: usize = 1024 * 1024;
@@ -153,7 +153,7 @@ const LinuxHost = struct {
         frame[4] = @intFromPtr(start); // r12
         frame[5] = 0; // rbx
         frame[6] = 0; // rbp
-        frame[7] = @intFromPtr(&ps5LinuxFiberStart);
+        frame[7] = @intFromPtr(&ps5SysVFiberStart);
         context.* = .{ .stack_pointer = top - 72, .stack = stack };
         return context;
     }
@@ -162,7 +162,7 @@ const LinuxHost = struct {
         const target: *Context = @ptrCast(@alignCast(raw_target));
         const source = current orelse return;
         current = target;
-        ps5LinuxFiberSwitch(&source.stack_pointer, target.stack_pointer);
+        ps5SysVFiberSwitch(&source.stack_pointer, target.stack_pointer);
     }
 
     fn DeleteFiber(raw_fiber: *anyopaque) void {
@@ -171,15 +171,14 @@ const LinuxHost = struct {
         std.heap.page_allocator.destroy(context);
     }
 
-    extern fn ps5LinuxFiberSwitch(save: *u64, load: u64) callconv(.c) void;
-    extern fn ps5LinuxFiberStart() callconv(.c) void;
+    extern fn ps5SysVFiberSwitch(save: *u64, load: u64) callconv(.c) void;
+    extern fn ps5SysVFiberStart() callconv(.c) void;
 
     comptime {
-        if (builtin.cpu.arch == .x86_64 and builtin.os.tag == .linux) asm (
+        if (supported and builtin.os.tag != .windows) asm (
             \\.text
             \\.p2align 4
-            \\.globl ps5LinuxFiberSwitch
-            \\ps5LinuxFiberSwitch:
+        ++ (if (builtin.os.tag == .macos) "\n.globl _ps5SysVFiberSwitch\n_ps5SysVFiberSwitch:\n" else "\n.globl ps5SysVFiberSwitch\nps5SysVFiberSwitch:\n") ++
             \\  pushq %rbp
             \\  pushq %rbx
             \\  pushq %r12
@@ -198,8 +197,7 @@ const LinuxHost = struct {
             \\  popq %rbp
             \\  retq
             \\.p2align 4
-            \\.globl ps5LinuxFiberStart
-            \\ps5LinuxFiberStart:
+        ++ (if (builtin.os.tag == .macos) "\n.globl _ps5SysVFiberStart\n_ps5SysVFiberStart:\n" else "\n.globl ps5SysVFiberStart\nps5SysVFiberStart:\n") ++
             \\  subq $8, %rsp
             \\  movq %r13, %rdi
             \\  callq *%r12

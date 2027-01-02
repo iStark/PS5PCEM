@@ -30,10 +30,13 @@ produce and a checked failure explains far more than undefined behaviour.
 `-Doptimize=Debug` selects the unoptimized build when a debugger needs it, and
 `-Doptimize=ReleaseFast` drops the checks for roughly another six per cent.
 
-None of them depends on anything beyond the Zig standard library. The tooling
-cross-compiles to Windows, Linux, and macOS. Direct guest execution currently
-requires Windows x86-64; the other targets still build the inspection and HLE
-layers but report the native bridge as unsupported.
+The Zig tools cross-compile to Windows, Linux, and macOS. The
+[macOS launcher](../macos.md) builds on a Mac with Apple's Command Line
+Tools. Its SwiftUI front end and Zig archive tools run natively on both
+Intel and Apple Silicon. The bundled x86-64 runner uses Rosetta on Apple
+Silicon. Darwin handles common FS-relative TLS accesses in the guest fault
+handler. The launcher displays CPU-written VideoOut buffers over a local
+socket. GPU rendering on macOS is still unsupported.
 
 The repository includes these command-line tools and hardware probes:
 
@@ -46,8 +49,8 @@ zig build pm4-dump    -- capture.bin   # decode a captured GPU command stream
 zig build graph-info  -- eboot.bin     # map and relocate the reachable PRX graph
 zig build game-run    -- eboot.bin     # load, initialize, and enter the title
 zig build game-run    -- --app0 full/game patched/eboot.bin # use full content with a patched executable
-zig build build-launcher               # install only the native Windows launcher
-zig build launcher                      # open the native Windows launcher
+zig build build-launcher               # install the native launcher
+zig build launcher                     # open the native launcher
 zig build vulkan-smoke                 # run the headless compute/graphics probe
 zig build vulkan-smoke -- --probe-spv out/compute-0xADDRESS.spv # compile a saved compute module
 zig build vulkan-smoke -- --probe-spv-cached out/compute-0xADDRESS.spv # use the loaded driver cache

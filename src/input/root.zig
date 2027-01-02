@@ -100,11 +100,10 @@ var key_press_latch: KeyPressLatch = .{};
 
 /// Keys held in the emulator's own window, by Windows virtual-key code.
 ///
-/// Windows answers held-key queries directly with GetAsyncKeyState. X11 has no
-/// such query for a single window, so on Linux the window thread records every
-/// press and release here, translated to the same codes the key mapping uses.
+/// Windows answers held-key queries directly with GetAsyncKeyState. Linux
+/// and macOS record window events here, translated to the same key codes.
 var held_keys: KeyPressLatch = .{};
-/// Whether the emulator window has keyboard focus. Only kept on Linux, where
+/// Whether the emulator window has keyboard focus. Kept on Linux and macOS, where
 /// the window thread reports focus changes; Windows asks for the foreground
 /// window instead.
 var keyboard_focused = std.atomic.Value(bool).init(false);
@@ -176,7 +175,7 @@ test "a Cyrillic layout keeps WASD on its physical keys" {
     try std.testing.expectEqual(@as(?u8, null), virtualKeyFromKey(0xffff, 9));
 }
 
-/// Records a key going down or up in the emulator window (Linux).
+/// Records a key going down or up in the emulator window.
 pub fn noteKeyState(key: usize, down: bool) void {
     if (key >= 256) return;
     const bit = @as(u64, 1) << @as(u6, @intCast(key % 64));
@@ -187,7 +186,7 @@ pub fn noteKeyState(key: usize, down: bool) void {
     }
 }
 
-/// Records the emulator window gaining or losing keyboard focus (Linux). Keys
+/// Records the emulator window gaining or losing keyboard focus. Keys
 /// released while another window has focus never report their release here,
 /// so losing focus releases everything.
 pub fn noteKeyboardFocus(focused: bool) void {
@@ -198,9 +197,9 @@ pub fn noteKeyboardFocus(focused: bool) void {
     }
 }
 
-/// An environment variable on Linux, read through libc.
+/// An environment variable read through libc.
 fn posixEnvironment(comptime name: [:0]const u8) ?[]const u8 {
-    if (comptime builtin.os.tag != .linux or !builtin.link_libc) return null;
+    if (comptime (builtin.os.tag != .linux and builtin.os.tag != .macos) or !builtin.link_libc) return null;
     const value = std.c.getenv(name) orelse return null;
     return std.mem.span(value);
 }
@@ -297,8 +296,29 @@ pub fn read() State {
     return state;
 }
 
+// The macOS launcher owns the window. Its local VideoOut socket carries
+// controller keys in the opposite direction. A zero byte releases all keys,
+// bit 7 denotes a key-up, and short taps survive until the next pad read.
+fn macKey(event: u8) void {
+    if (event == 0) return noteKeyboardFocus(false);
+    const key = event & 0x7f;
+    const down = event & 0x80 == 0;
+    noteKeyboardFocus(true);
+    noteKeyState(key, down);
+    if (down) noteKeyPress(key);
+}
+
+fn pollMacKeyboard() void {
+    if (posixEnvironment("PS5_MAC_VIDEO") == null) return;
+    var events: [128]u8 = undefined;
+    const n = std.c.recv(0, &events, events.len, std.c.MSG.DONTWAIT);
+    if (n == 0) noteKeyboardFocus(false);
+    if (n > 0) for (events[0..@intCast(n)]) |event| macKey(event);
+}
+
 fn mergeKeyboard(state: *State, keys: Mapping) void {
-    if (comptime builtin.os.tag == .linux) {
+    if (comptime builtin.os.tag == .macos) pollMacKeyboard();
+    if (comptime builtin.os.tag == .linux or builtin.os.tag == .macos) {
         if (!keyboard_focused.load(.acquire)) return;
     } else {
         if (comptime builtin.os.tag != .windows) return;
@@ -486,7 +506,7 @@ fn latchedKey(key: u8, presses: [4]u64) bool {
 }
 
 fn keyDown(key: u8, presses: [4]u64) bool {
-    if (comptime builtin.os.tag == .linux) {
+    if (comptime builtin.os.tag == .linux or builtin.os.tag == .macos) {
         const held = held_keys.words[key / 64].load(.acquire);
         return latchedKey(key, presses) or held & (@as(u64, 1) << @as(u6, @intCast(key % 64))) != 0;
     }
@@ -632,4 +652,17 @@ test "keyboard and scripted sessions do not drive a physical controller" {
         resetLightBar();
         try std.testing.expect(!feedback.currentOutput().light_bar.active);
     }
+}
+
+test "macOS game keys preserve taps and release on focus loss" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    defer macKey(0);
+    macKey(0x20);
+    macKey(0xa0);
+    macKey('W');
+    try std.testing.expect(keyDown(0x20, key_press_latch.take()));
+    try std.testing.expect(!keyDown(0x20, key_press_latch.take()));
+    try std.testing.expect(keyDown('W', key_press_latch.take()));
+    macKey(0);
+    try std.testing.expect(!keyDown('W', key_press_latch.take()));
 }

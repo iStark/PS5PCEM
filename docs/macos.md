@@ -1,0 +1,79 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<!-- Copyright (C) 2026 Artur Strazewicz -->
+
+# PS5PCEM launcher for macOS
+
+The universal launcher, library and archive tools run natively on Intel and
+Apple Silicon with macOS 13 or later. Every build includes the x86-64
+`game-run` executable. It runs directly on Intel and requires Rosetta on
+Apple Silicon. The Mac port is experimental.
+
+**Run only trusted content.** The [CPU bridge](../src/cpu/macos.c) executes
+guest machine code inside a local process with your user permissions.
+The runner is not a security sandbox.
+
+## Build and open
+
+On a Mac with Zig 0.16.0 and Apple's Command Line Tools (or Xcode) installed,
+run these commands from the repository root.
+
+```sh
+zig build                   # Includes zig-out/bin/PS5PCEM.app
+zig build build-launcher    # Build just the app and its dependencies
+zig build launcher          # Build and open the app
+zig build test-launcher     # Launch a synthetic executable from disk and ZAR
+zig build package-macos     # zig-out/PS5PCEM-<version>-macos-universal.zip
+```
+
+The build combines the two launcher and archive tool slices with `lipo`,
+embeds the runner and applies an ad hoc signature. The ZIP is a local development
+build without Developer ID signing or Apple notarization. Copy the app
+to Applications or open it directly from the build directory.
+
+## Library
+
+- Use **Add game** (⌘O) or drop a game folder, `eboot.bin` or `.zar` into
+  the window. A folder may contain `eboot.bin`, `decrypted/eboot.bin` or
+  `sce_sys/eboot.bin`. These take precedence over a single top-level ZAR.
+  When a folder has multiple archives, select a specific archive.
+- The library reads `sce_sys/param.json` and `sce_sys/icon0.png` locally.
+  Search by name, title ID or path. Click a star to mark a favorite
+  among the 48 recent entries. **Remove from library** leaves all files on disk.
+  Reconnect an external drive and press ⌘R to refresh unavailable titles.
+- **Extract archive** (⌘E) uses the bundled `pkgextractor` for debug PKG,
+  ZAR and FFPFSC files. Choose a new output folder. Successful extraction
+  adds the folder if it contains a game. Stopping or failing can leave
+  partial output. Retail PKG files are unsupported.
+- The interface starts in English regardless of the system language.
+  **Settings → Language** offers the same choices as the Windows and
+  Linux launchers, in the same order. English, Russian, German, French,
+  Simplified Chinese, Spanish, Arabic, Brazilian Portuguese, Turkish,
+  Japanese, Hindi and Korean are available. The app saves the choice and
+  reloads localized game titles.
+
+## Running a game
+
+Select an entry and click **Launch**, press Return or double-click it.
+**Stop** ends the child process. The launcher passes the folder and
+executable as separate arguments or streams a ZAR archive directly.
+An optional custom executable can be selected in **Settings** (⌘,).
+Clear the override to restore the bundled runner.
+
+The runner loads decrypted executables and their modules, dispatches guest
+threads and handles common thread-local memory accesses on macOS. The
+launcher can display guest-written SDR VideoOut buffers. The runner sends
+RGBA frames over a private socket, with the original output streams going
+to the log. This path does not execute GPU draw or compute commands.
+Games that require Vulkan or DirectX rendering cannot display normal gameplay.
+The game window forwards WASD for the left stick, the arrow keys for the
+directional pad, Space for Cross, E for Circle, F for Square, Q for Triangle
+and Return for Options. Switching windows releases held keys. Audio, physical
+controllers and compatibility with commercial titles have not been verified.
+The automated launch test runs a small x86-64 program that reads thread-local
+memory and returns 42.
+
+The app keeps library paths and preferences in macOS user defaults under
+`com.ps5pcem.launcher`. **Data folder** opens
+`~/Library/Application Support/PS5PCEM/`, the working directory for the
+runner. Each operation replaces its previous `game-run.log` or
+`extraction.log` there.

@@ -32,6 +32,38 @@ pub fn build(b: *std.Build) void {
         "optimize",
         "Prioritize performance, safety, or binary size",
     ) orelse .ReleaseSafe;
+    const d3d12_runtime = b.step("install-d3d12-runtime", "Install the pinned DXC compiler, validator and licenses");
+    const modules = buildModules(b, target, optimize, d3d12_runtime, true);
+    buildTools(b, target, optimize, d3d12_runtime, modules);
+}
+
+const Modules = struct {
+    memory: *std.Build.Module,
+    mod: *std.Build.Module,
+    gpu: *std.Build.Module,
+    renderdoc: *std.Build.Module,
+    vulkan: *std.Build.Module,
+    d3d12: *std.Build.Module,
+    window: *std.Build.Module,
+    input: *std.Build.Module,
+    loader: *std.Build.Module,
+    zarchive: *std.Build.Module,
+    ffpfsc: *std.Build.Module,
+    hle: *std.Build.Module,
+    cpu: *std.Build.Module,
+    diag: *std.Build.Module,
+    runtime: *std.Build.Module,
+    archive_path: *std.Build.Module,
+};
+
+fn privateModule(b: *std.Build, _: []const u8, options: std.Build.Module.CreateOptions) *std.Build.Module {
+    return b.createModule(options);
+}
+
+// A native arm64 toolchain still needs a separate x86-64 graph for game-run.
+// Private modules keep the caller's public module targets unchanged.
+fn buildModules(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, d3d12_runtime: *std.Build.Step, comptime publish: bool) Modules {
+    const add = if (publish) std.Build.addModule else privateModule;
     const libatrac9 = b.dependency("libatrac9", .{});
     const minimp3 = b.dependency("minimp3", .{});
     const faad2 = b.dependency("faad2", .{});
@@ -41,7 +73,7 @@ pub fn build(b: *std.Build) void {
     // Fixed-address guest virtual memory. Kept below loader and HLE so both can
     // use the same identity-mapped address space without depending on each
     // other.
-    const memory = b.addModule("memory", .{
+    const memory = add(b, "memory", .{
         .root_source_file = b.path("src/memory/root.zig"),
         .target = target,
         .optimize = optimize,
@@ -49,7 +81,7 @@ pub fn build(b: *std.Build) void {
 
     // The shader decoder. Kept separate from the CLI so it can be consumed as
     // a module, or later built as a static library with a C ABI.
-    const mod = b.addModule("rdna2", .{
+    const mod = add(b, "rdna2", .{
         .root_source_file = b.path("src/rdna2/root.zig"),
         .target = target,
         .optimize = optimize,
@@ -57,7 +89,7 @@ pub fn build(b: *std.Build) void {
 
     // The GPU command stream and draw-boundary shader state. Shader scalar
     // provenance reuses the standalone RDNA2 decoder without coupling it to HLE.
-    const gpu = b.addModule("gpu", .{
+    const gpu = add(b, "gpu", .{
         .root_source_file = b.path("src/gpu/root.zig"),
         .target = target,
         .optimize = optimize,
@@ -67,7 +99,7 @@ pub fn build(b: *std.Build) void {
     });
 
     // RenderDoc capture adapter. Only std; loaded by the renderer on demand.
-    const renderdoc = b.addModule("renderdoc", .{
+    const renderdoc = add(b, "renderdoc", .{
         .root_source_file = b.path("src/diag/renderdoc.zig"),
         .target = target,
         .optimize = optimize,
@@ -75,7 +107,7 @@ pub fn build(b: *std.Build) void {
 
     // Host renderer foundation. Vulkan is loaded dynamically at runtime, so
     // compiling the emulator does not require SDK headers or loader libraries.
-    const vulkan = b.addModule("vulkan", .{
+    const vulkan = add(b, "vulkan", .{
         .root_source_file = b.path("src/vulkan/root.zig"),
         .target = target,
         .optimize = optimize,
@@ -86,12 +118,11 @@ pub fn build(b: *std.Build) void {
         },
     });
 
-    const d3d12 = b.addModule("d3d12", .{
+    const d3d12 = add(b, "d3d12", .{
         .root_source_file = b.path("src/d3d12/root.zig"),
         .target = target,
         .optimize = optimize,
     });
-    const d3d12_runtime = b.step("install-d3d12-runtime", "Install the pinned DXC compiler, validator and licenses");
     if (target.result.os.tag == .windows) {
         const spirv_cross = b.dependency("spirv_cross", .{});
         if (b.lazyDependency("dxc", .{})) |dxc| {
@@ -127,7 +158,7 @@ pub fn build(b: *std.Build) void {
 
     // Native host-window ownership. Kept separate from Vulkan so the renderer
     // continues to support headless diagnostics and non-Windows builds.
-    const window = b.addModule("window", .{
+    const window = add(b, "window", .{
         .root_source_file = b.path("src/window/root.zig"),
         .target = target,
         .optimize = optimize,
@@ -135,7 +166,7 @@ pub fn build(b: *std.Build) void {
 
     // Host keyboard and XInput polling. Kept out of libScePad so the guest ABI
     // remains independent from the launcher and Windows message handling.
-    const input = b.addModule("input", .{
+    const input = add(b, "input", .{
         .root_source_file = b.path("src/input/root.zig"),
         .target = target,
         .optimize = optimize,
@@ -144,7 +175,7 @@ pub fn build(b: *std.Build) void {
     window.addImport("input", input);
 
     // Guest module images: ELF64 parsing and the dynamic linking tables.
-    const loader = b.addModule("loader", .{
+    const loader = add(b, "loader", .{
         .root_source_file = b.path("src/loader/root.zig"),
         .target = target,
         .optimize = optimize,
@@ -157,7 +188,7 @@ pub fn build(b: *std.Build) void {
 
     // ZArchive (.zar) game dumps: zstd-compressed blocks, a file tree, and a
     // big-endian footer, reimplemented in pure Zig. No third-party code.
-    const zarchive = b.addModule("zarchive", .{
+    const zarchive = add(b, "zarchive", .{
         .root_source_file = b.path("src/zarchive/root.zig"),
         .imports = &.{.{ .name = "archive_path", .module = archive_path }},
         .target = target,
@@ -166,7 +197,7 @@ pub fn build(b: *std.Build) void {
 
     // FPFS (.ffpfsc) game dumps: a PFS v2 image around a single PFSC-packed
     // exFAT volume, reimplemented in pure Zig. Read-only, never mounts.
-    const ffpfsc = b.addModule("ffpfsc", .{
+    const ffpfsc = add(b, "ffpfsc", .{
         .root_source_file = b.path("src/ffpfsc/root.zig"),
         .imports = &.{.{ .name = "archive_path", .module = archive_path }},
         .target = target,
@@ -176,7 +207,7 @@ pub fn build(b: *std.Build) void {
     // Firmware emulation: identifier derivation, the symbol registry, and the
     // guest-facing libraries. Thread bootstrap consumes immutable TLS
     // templates from the loader without introducing a dependency back into it.
-    const hle = b.addModule("hle", .{
+    const hle = add(b, "hle", .{
         .root_source_file = b.path("src/hle/root.zig"),
         .target = target,
         .optimize = optimize,
@@ -481,7 +512,7 @@ pub fn build(b: *std.Build) void {
 
     // Guest CPU dispatch: host worker lifecycle and scheduler semantics stay
     // separate from the platform-specific machine execution bridge.
-    const cpu = b.addModule("cpu", .{
+    const cpu = add(b, "cpu", .{
         .root_source_file = b.path("src/cpu/root.zig"),
         .target = target,
         .optimize = optimize,
@@ -492,10 +523,15 @@ pub fn build(b: *std.Build) void {
         },
     });
 
+    if (target.result.os.tag == .macos and target.result.cpu.arch == .x86_64) {
+        cpu.link_libc = true;
+        cpu.addCSourceFile(.{ .file = b.path("src/cpu/macos.c"), .flags = &.{ "-std=c11", "-O2" } });
+    }
+
     // Failure attribution: guest addresses back to modules and exports, and
     // captured faults into readable reports. Depends on cpu only for the fault
     // record layout, so nothing in the execution path depends on diagnostics.
-    const diag = b.addModule("diag", .{
+    const diag = add(b, "diag", .{
         .root_source_file = b.path("src/diag/root.zig"),
         .target = target,
         .optimize = optimize,
@@ -508,7 +544,7 @@ pub fn build(b: *std.Build) void {
 
     // End-to-end composition: address space, ELF loader, HLE export database,
     // and optional CPU dispatch wired together by one process runtime.
-    const runtime = b.addModule("runtime", .{
+    const runtime = add(b, "runtime", .{
         .root_source_file = b.path("src/runtime/root.zig"),
         .target = target,
         .optimize = optimize,
@@ -521,6 +557,44 @@ pub fn build(b: *std.Build) void {
             .{ .name = "zarchive", .module = zarchive },
         },
     });
+
+    return .{
+        .memory = memory,
+        .mod = mod,
+        .gpu = gpu,
+        .renderdoc = renderdoc,
+        .vulkan = vulkan,
+        .d3d12 = d3d12,
+        .window = window,
+        .input = input,
+        .loader = loader,
+        .zarchive = zarchive,
+        .ffpfsc = ffpfsc,
+        .hle = hle,
+        .cpu = cpu,
+        .diag = diag,
+        .runtime = runtime,
+        .archive_path = archive_path,
+    };
+}
+
+fn buildTools(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, d3d12_runtime: *std.Build.Step, modules: Modules) void {
+    const memory = modules.memory;
+    const mod = modules.mod;
+    const gpu = modules.gpu;
+    const renderdoc = modules.renderdoc;
+    const vulkan = modules.vulkan;
+    const d3d12 = modules.d3d12;
+    const window = modules.window;
+    const input = modules.input;
+    const loader = modules.loader;
+    const zarchive = modules.zarchive;
+    const ffpfsc = modules.ffpfsc;
+    const hle = modules.hle;
+    const cpu = modules.cpu;
+    const diag = modules.diag;
+    const runtime = modules.runtime;
+    const archive_path = modules.archive_path;
 
     const exe = b.addExecutable(.{
         .name = "rdna2-disasm",
@@ -625,23 +699,34 @@ pub fn build(b: *std.Build) void {
     const graph_info_step = b.step("graph-info", "Map and relocate a guest module graph");
     graph_info_step.dependOn(&graph_info_cmd.step);
 
-    // Loads the title graph and enters the process through the native Windows
-    // x86-64 guest bridge.
+    // Guest instructions and the firmware ABI are x86-64. The macOS app and
+    // archive helpers are universal. Rosetta translates only the runner.
+    const mac_runner = builtin.os.tag == .macos and target.result.os.tag == .macos;
+    const runner_target = if (mac_runner) b.resolveTargetQuery(.{
+        .cpu_arch = .x86_64,
+        .cpu_model = .baseline,
+        .os_tag = .macos,
+        .os_version_min = .{ .semver = .{ .major = 13, .minor = 0, .patch = 0 } },
+    }) else target;
+    const runner_modules = if (mac_runner)
+        buildModules(b, runner_target, optimize, d3d12_runtime, false)
+    else
+        modules;
     const game_run = b.addExecutable(.{
         .name = "game-run",
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/game_run.zig"),
-            .target = target,
+            .target = runner_target,
             .optimize = optimize,
             .imports = &.{
-                .{ .name = "runtime", .module = runtime },
-                .{ .name = "loader", .module = loader },
-                .{ .name = "gpu", .module = gpu },
-                .{ .name = "vulkan", .module = vulkan },
-                .{ .name = "window", .module = window },
-                .{ .name = "d3d12", .module = d3d12 },
-                .{ .name = "zarchive", .module = zarchive },
-                .{ .name = "renderdoc", .module = renderdoc },
+                .{ .name = "runtime", .module = runner_modules.runtime },
+                .{ .name = "loader", .module = runner_modules.loader },
+                .{ .name = "gpu", .module = runner_modules.gpu },
+                .{ .name = "vulkan", .module = runner_modules.vulkan },
+                .{ .name = "window", .module = runner_modules.window },
+                .{ .name = "d3d12", .module = runner_modules.d3d12 },
+                .{ .name = "zarchive", .module = runner_modules.zarchive },
+                .{ .name = "renderdoc", .module = runner_modules.renderdoc },
             },
         }),
     });
@@ -673,6 +758,10 @@ pub fn build(b: *std.Build) void {
         // and the brk heap after it would land in the guest's system-managed
         // window, which starts at 256 KiB. 2 TiB is outside every aperture.
         game_run.image_base = 0x0200_0000_0000;
+    }
+    if (target.result.os.tag == .macos) {
+        game_run.headerpad_size = 0x1000;
+        game_run.stack_size = 64 * 1024 * 1024;
     }
     const install_game_run = b.addInstallArtifact(game_run, .{});
     install_game_run.step.dependOn(d3d12_runtime);
@@ -889,6 +978,11 @@ pub fn build(b: *std.Build) void {
 
     const test_step = b.step("test", "Run the test suite");
     const check_step = b.step("check", "Compile every module without running tests");
+    // The SwiftUI bundle requires the host SDK. Leave pure Zig cross-builds
+    // from Windows and Linux independent of Apple's command line tools.
+    if (builtin.os.tag == .macos and target.result.os.tag == .macos) {
+        addMacLauncher(b, archive_path, game_run, check_step, test_step);
+    }
     check_step.dependOn(&vulkan_smoke.step);
     if (launcher) |native_launcher| check_step.dependOn(&native_launcher.step);
     // The launcher's own tests cover its pure helpers, such as release-tag
@@ -938,6 +1032,9 @@ pub fn build(b: *std.Build) void {
     }
 
     const test_filter = b.option([]const u8, "test-filter", "Run only tests whose names contain this text");
+    const cpu_tests = b.addTest(.{ .root_module = runner_modules.cpu, .filters = if (test_filter) |filter| &.{filter} else &.{} });
+    if (target.result.os.tag == .linux) cpu_tests.pie = true;
+    b.step("test-cpu", "Run CPU dispatcher and native bridge tests").dependOn(&b.addRunArtifact(cpu_tests).step);
     const zarchive_tests = b.addTest(.{ .root_module = zarchive });
     b.step("test-zarchive", "Run ZArchive reader and extraction tests").dependOn(&b.addRunArtifact(zarchive_tests).step);
     const ffpfsc_tests = b.addTest(.{ .root_module = ffpfsc });
@@ -964,4 +1061,89 @@ pub fn build(b: *std.Build) void {
     b.step("test-vulkan", "Run Vulkan backend tests").dependOn(&b.addRunArtifact(vulkan_tests).step);
     const d3d12_tests = b.addTest(.{ .root_module = d3d12 });
     b.step("test-d3d12", "Run portable Direct3D 12 boundary tests").dependOn(&b.addRunArtifact(d3d12_tests).step);
+}
+
+fn addMacLauncher(b: *std.Build, archive_path: *std.Build.Module, game_run: *std.Build.Step.Compile, check: *std.Build.Step, tests: *std.Build.Step) void {
+    const assemble = b.addSystemCommand(&.{"/bin/bash"});
+    assemble.addFileArg(b.path("scripts/build-macos.sh"));
+    const app = assemble.addOutputDirectoryArg("PS5PCEM.app");
+    for ([_][]const u8{
+        "VERSION",                    "LICENSE",                  "assets/branding/ps5pcem-icon-source.png",
+        "packaging/macos/Info.plist", "src/macos/Library.swift",  "src/macos/App.swift",
+        "src/macos/Video.swift",      "src/macos/Launcher.swift", "src/macos/Views.swift",
+    }) |input| assemble.addFileInput(b.path(input));
+
+    for ([_][]const u8{ "ru", "de", "fr", "zh-Hans", "es", "ar", "pt-BR", "tr", "ja", "hi", "ko" }) |language|
+        assemble.addFileInput(b.path(b.fmt("packaging/macos/{s}.lproj/Localizable.strings", .{language})));
+
+    // Each helper must run natively on both CPUs, even on older Intel Macs
+    // that lack the AVX2 baseline used for native guest execution.
+    const archive_imports = &[_]std.Build.Module.Import{.{ .name = "archive_path", .module = archive_path }};
+    const zar = b.createModule(.{ .root_source_file = b.path("src/zarchive/root.zig"), .imports = archive_imports });
+    for ([_]std.Target.Cpu.Arch{ .x86_64, .aarch64 }) |arch| {
+        const target = b.resolveTargetQuery(.{
+            .cpu_arch = arch,
+            .cpu_model = .baseline,
+            .os_tag = .macos,
+            .os_version_min = .{ .semver = .{ .major = 13, .minor = 0, .patch = 0 } },
+        });
+        const extractor = b.createModule(.{
+            .root_source_file = b.path("src/pkgextractor.zig"),
+            .target = target,
+            .optimize = .ReleaseSafe,
+            .strip = true,
+        });
+        extractor.addImport("pkg", b.createModule(.{ .root_source_file = b.path("src/pkg/root.zig") }));
+        extractor.addImport("ffpfsc", b.createModule(.{ .root_source_file = b.path("src/ffpfsc/root.zig"), .imports = archive_imports }));
+        extractor.addImport("zarchive", zar);
+        const probe = b.createModule(.{
+            .root_source_file = b.path("src/macos/zar_info.zig"),
+            .target = target,
+            .optimize = .ReleaseSafe,
+            .strip = true,
+        });
+        probe.addImport("zarchive", zar);
+        for ([_]*std.Build.Step.Compile{
+            b.addExecutable(.{ .name = "pkgextractor", .root_module = extractor }),
+            b.addExecutable(.{ .name = "zar-info", .root_module = probe }),
+        }) |helper| {
+            // codesign adds LC_CODE_SIGNATURE on Intel. Leave room before
+            // __text so the new load command cannot overlap the first function.
+            helper.headerpad_size = 0x1000;
+            assemble.addArtifactArg(helper);
+        }
+    }
+
+    assemble.addArtifactArg(game_run);
+    assemble.addDirectoryArg(b.path("docs/licenses"));
+    const install = b.addInstallDirectory(.{ .source_dir = app, .install_dir = .bin, .install_subdir = "PS5PCEM.app" });
+    b.step("build-launcher", "Build the universal macOS launcher").dependOn(&install.step);
+    b.getInstallStep().dependOn(&install.step);
+    check.dependOn(&assemble.step);
+    const installed = b.getInstallPath(.bin, "PS5PCEM.app");
+    const open = b.addSystemCommand(&.{ "/usr/bin/open", installed });
+    open.step.dependOn(&install.step);
+    b.step("launcher", "Open the PS5PCEM launcher").dependOn(&open.step);
+
+    const swift = b.addSystemCommand(&.{ "/usr/bin/xcrun", "swiftc", "-parse-as-library" });
+    for ([_][]const u8{ "Library.swift", "Launcher.swift", "Video.swift", "tests/Tests.swift" }) |source|
+        swift.addFileArg(b.path(b.fmt("src/macos/{s}", .{source})));
+    swift.addArg("-o");
+    const paths = b.addOptions();
+    paths.addOptionPath("test_runner", swift.addOutputFileArg("macos-tests"));
+    paths.addOptionPath("app", app);
+    const fixture_loader = b.createModule(.{ .root_source_file = b.path("src/loader/root.zig") });
+    const integration = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("src/macos/tests/integration.zig"),
+        .target = b.graph.host,
+        .imports = &.{ .{ .name = "zarchive", .module = zar }, .{ .name = "paths", .module = paths.createModule() }, .{ .name = "loader", .module = fixture_loader } },
+    }) });
+    const verify = b.addRunArtifact(integration);
+    b.step("test-launcher", "Test the macOS launcher and bundled helpers").dependOn(&verify.step);
+    tests.dependOn(&verify.step);
+    const version = std.mem.trim(u8, @embedFile("VERSION"), " \t\r\n");
+    const zip = b.getInstallPath(.prefix, b.fmt("PS5PCEM-{s}-macos-universal.zip", .{version}));
+    const package = b.addSystemCommand(&.{ "/usr/bin/ditto", "-c", "-k", "--keepParent", installed, zip });
+    package.step.dependOn(&install.step);
+    b.step("package-macos", "Zip the universal macOS launcher").dependOn(&package.step);
 }

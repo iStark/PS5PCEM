@@ -217,7 +217,7 @@ pub const FaultAccess = enum(u32) {
     execute,
 };
 
-/// Register state captured by the Windows vectored exception handler before
+/// Register state captured by the host exception handler before
 /// the native bridge leaves guest execution.
 pub const GuestRegisters = extern struct {
     rax: u64 = 0,
@@ -296,11 +296,10 @@ pub const Bridge = struct {
     }
 };
 
-/// Whether this build can contain the direct x86-64 execution path, on Windows
-/// or Linux. Runtime availability additionally depends on the operating system
-/// exposing user-mode RDFSBASE/WRFSBASE support.
+/// Darwin emulates the common FS-relative TLS accesses. The other native
+/// bridges additionally require user-mode RDFSBASE/WRFSBASE support.
 pub const can_use_native_bridge = builtin.cpu.arch == .x86_64 and
-    (builtin.os.tag == .windows or builtin.os.tag == .linux);
+    (builtin.os.tag == .windows or builtin.os.tag == .linux or builtin.os.tag == .macos);
 
 const NativeCallFrame = extern struct {
     // The first 272 bytes are shared with the hand-written assembly below.
@@ -327,6 +326,8 @@ const NativeCallFrame = extern struct {
     thread_handle: u64 = 0,
     guest_arguments: [maximum_arguments]u64 = [_]u64{0} ** maximum_arguments,
     fault: FaultInfo = .{},
+    tls_start: u64 = 0,
+    tls_size: u64 = 0,
 };
 
 comptime {
@@ -486,14 +487,13 @@ fn ensureNullObjectStub() u64 {
     return @intFromPtr(&null_object_stub);
 }
 
-/// Direct System V AMD64 execution on a Windows x86-64 host.
+/// Direct System V AMD64 execution on a supported x86-64 host.
 ///
 /// Windows x64 uses GS rather than FS for its TEB, so Zig and Win32 remain able
 /// to run while the guest FS base is installed. The assembly boundary still
 /// restores FS before it returns to ordinary Zig code and preserves every
 /// register which Win64 requires a callee to retain, including XMM6-XMM15.
-/// Other hosts intentionally report `error.Unsupported`: POSIX runtimes use FS
-/// for host TLS and need import trampolines that restore it before entering HLE.
+/// Linux switches FS at the firmware boundary. Darwin keeps host TLS intact.
 pub const NativeBridge = struct {
     allocator: std.mem.Allocator = undefined,
     address_space: *memory.AddressSpace = undefined,
@@ -599,6 +599,8 @@ pub const NativeBridge = struct {
 
         var frame: NativeCallFrame align(16) = .{
             .guest_fs_base = request.context.fs_base,
+            .tls_start = request.context.tls_mapping_address,
+            .tls_size = request.context.tls_mapping_size,
             .owner = self,
             .thread_handle = request.thread_handle,
             .guest_arguments = request.arguments,
@@ -801,8 +803,57 @@ const NativeMachine = if (!can_use_native_bridge)
     UnsupportedMachine
 else if (builtin.os.tag == .linux)
     LinuxX64Machine
+else if (builtin.os.tag == .macos)
+    DarwinX64Machine
 else
     WindowsX64Machine;
+
+const DarwinX64Machine = struct {
+    extern fn ps5DarwinCall(entry: u64, stack: u64, args: *const [maximum_arguments]u64, fs: u64, tls: u64, size: u64, fault: *FaultInfo) u64;
+    extern fn ps5DarwinInstall(emulate: *const fn (*u64, *[256]u8) callconv(.c) c_int) c_int;
+    extern fn ps5DarwinRemove() void;
+    extern fn ps5DarwinEscape() noreturn;
+    var installed: u8 = 0;
+
+    fn isSupported() bool {
+        return true;
+    }
+
+    fn installFaultHandler() ?*anyopaque {
+        return if (ps5DarwinInstall(emulateIllegal) != 0) &installed else null;
+    }
+
+    // Reuse the same SSE4a and MONITORX/MWAITX emulation as the other hosts.
+    fn emulateIllegal(ip: *u64, xmm: *[256]u8) callconv(.c) c_int {
+        var context = std.mem.zeroes(std.os.windows.CONTEXT);
+        context.Rip = ip.*;
+        const registers: *[256]u8 = @ptrCast(&context.DUMMYUNIONNAME.DUMMYSTRUCTNAME.Xmm0);
+        registers.* = xmm.*;
+        if (!WindowsX64Machine.tryEmulateIllegalInstruction(&context)) return 0;
+        ip.* = context.Rip;
+        xmm.* = registers.*;
+        return 1;
+    }
+
+    fn removeFaultHandler(_: *anyopaque) void {
+        ps5DarwinRemove();
+    }
+
+    fn call(frame: *NativeCallFrame, entry: u64, stack: u64) u64 {
+        comptime std.debug.assert(@sizeOf(FaultInfo) == 176);
+        const firmware_state = hle.host_stack.CallState.capture();
+        defer firmware_state.restore();
+        return ps5DarwinCall(entry, stack, &frame.guest_arguments, frame.guest_fs_base, frame.tls_start, frame.tls_size, &frame.fault);
+    }
+
+    fn escape(_: *NativeCallFrame) noreturn {
+        ps5DarwinEscape();
+    }
+
+    fn readFsBase() u64 {
+        return 0;
+    }
+};
 
 const UnsupportedMachine = struct {
     fn isSupported() bool {
@@ -3423,7 +3474,7 @@ test "fault emulation refuses a faulting Rip outside host-readable code" {
         // fault: decoding opcodes from an unreadable Rip aborted the host.
         var context = std.mem.zeroes(std.os.windows.CONTEXT);
         context.Rip = std.math.maxInt(u64) & ~@as(u64, 0xfff);
-        context.Rdx = 0x1_0078_5a4d;
+        context.Rdx = memory.system_managed.start + 0x78_5a4d;
         context.Rcx = 0;
         try std.testing.expect(!WindowsX64Machine.tryEmulateNullObjectCompare(&context, 0x20));
         try std.testing.expect(!WindowsX64Machine.tryEmulateNullMemoryLoad(&context, 0x20));
@@ -3443,7 +3494,7 @@ test "an unmapped optional linked-list payload follows its null branch" {
         var context = std.mem.zeroes(std.os.windows.CONTEXT);
         context.Rip = @intFromPtr(&code);
         context.Rax = 0xfeed_face;
-        context.Rdx = 0x1_0078_5a4d;
+        context.Rdx = memory.system_managed.start + 0x78_5a4d;
         try std.testing.expect(WindowsX64Machine.tryEmulateUnmappedOptionalPointerLoad(
             &context,
             context.Rdx + 8,
@@ -4245,7 +4296,7 @@ extern fn ps5NativeCallWindowsX64(
 extern fn ps5NativeEscapeWindowsX64(frame: *NativeCallFrame) callconv(.winapi) noreturn;
 
 comptime {
-    if (can_use_native_bridge) asm (
+    if (can_use_native_bridge and builtin.os.tag != .macos) asm (
         \\.text
         \\.p2align 4
         \\.globl ps5NativeCallWindowsX64

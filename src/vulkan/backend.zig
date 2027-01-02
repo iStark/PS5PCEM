@@ -7440,7 +7440,7 @@ pub const Renderer = struct {
                 if (surface_functions.?.create_xlib_surface(instance_handle, &surface_info, null, &surface) != vk.success) {
                     return Error.SurfaceCreationFailed;
                 }
-            } else {
+            } else if (builtin.os.tag == .windows) {
                 const surface_info = vk.Win32SurfaceCreateInfoKHR{
                     .instance = window.instance,
                     .window = window.window,

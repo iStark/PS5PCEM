@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Artur Strazewicz
 
 //! Loads, initializes, and enters a decrypted PS5 title through the native
-//! Windows x86-64 guest bridge.
+//! x86-64 guest bridge.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -49,7 +49,7 @@ const usage =
     \\enters the title process. --app0 supplies full game content when eboot.bin
     \\comes from a sparse patch directory. A ZArchive dump (.zar) streams
     \\read-only without extracting; --app0 also accepts one, with the
-    \\archive-relative executable as the last argument. Direct execution requires Windows or Linux x86-64.
+    \\archive-relative executable as the last argument. Direct execution requires x86-64 (experimental on macOS).
     \\PS5_GRAPHICS_API=vulkan|d3d12 selects the renderer. D3D12 is experimental and Windows-only.
     \\PS5_FPS_LIMIT=30|60|120|0 caps completed flips; 0 or unset leaves them uncapped.
     \\PS5_GAME_PATCHES=auto|off|astro-bot-1080p selects verified in-memory game patches.
@@ -464,7 +464,8 @@ fn run(init: std.process.Init) !bool {
     else
         (if (isArchivePath(executable_path) and !isDirectoryPath(io, executable_path)) executable_path else null);
     const archive_executable: []const u8 = if (has_app0_override) args[3] else "eboot.bin";
-    const selected_api = if (init.minimal.environ.getAlloc(allocator, graphics_api.environment_name)) |value| api: {
+    const mac_cpu = builtin.os.tag == .macos and builtin.cpu.arch == .x86_64;
+    const selected_api = if (mac_cpu) graphics_api.default else if (init.minimal.environ.getAlloc(allocator, graphics_api.environment_name)) |value| api: {
         defer allocator.free(value);
         break :api graphics_api.Api.parse(value) orelse {
             try stderr.print("Invalid {s}='{s}'; expected vulkan or d3d12\n", .{ graphics_api.environment_name, value });
@@ -472,7 +473,7 @@ fn run(init: std.process.Init) !bool {
             return false;
         };
     } else |_| graphics_api.default;
-    if (!selected_api.supportsPlatform(builtin.os.tag)) {
+    if (!mac_cpu and !selected_api.supportsPlatform(builtin.os.tag)) {
         try stderr.print("{s} is unavailable on {s}; select Vulkan\n", .{ selected_api.label(), @tagName(builtin.os.tag) });
         try stderr.flush();
         return false;
@@ -536,7 +537,11 @@ fn run(init: std.process.Init) !bool {
     } else {
         try out.writeAll("  Frame limit  none\n");
     }
-    try out.print("  Renderer  {s}{s}\n", .{ selected_api.label(), if (selected_api == .d3d12) " (experimental; incomplete guest graphics support)" else "" });
+    if (mac_cpu) {
+        try out.writeAll("  Experimental macOS x86-64 CPU bridge, no GPU renderer\n");
+    } else {
+        try out.print("  Renderer  {s}{s}\n", .{ selected_api.label(), if (selected_api == .d3d12) " (experimental; incomplete guest graphics support)" else "" });
+    }
     try out.print("  Game preference  {s}; applied by titles that read system game presets\n", .{game_preset.label()});
     try out.flush();
 
@@ -913,9 +918,11 @@ fn run(init: std.process.Init) !bool {
         emu.disableCpuDispatcher();
         runtime.firmware.libs.videodec2.attachVideoFrameSink(null);
         runtime.firmware.libs.agc_submit.attachBackend(null);
-        if (renderer_initialized) renderer.deinit();
-        if (directx_renderer) |*directx| directx.deinit();
-        if (window_initialized) host_window.deinit();
+        if (!mac_cpu) {
+            if (renderer_initialized) renderer.deinit();
+            if (directx_renderer) |*directx| directx.deinit();
+            if (window_initialized) host_window.deinit();
+        }
     }
 
     const force_headless = init.minimal.environ.containsUnempty(allocator, "PS5_HEADLESS") catch false;
@@ -1284,7 +1291,11 @@ fn run(init: std.process.Init) !bool {
         break :parse @min(std.fmt.parseInt(u64, text, 10) catch default_retirement_slack_mib, 1024);
     } else |_| default_retirement_slack_mib) * 1024 * 1024;
     // Linux presents to an X11 window through VK_KHR_xlib_surface.
-    if (selected_api == .d3d12) {
+    const mac_display = mac_cpu and !force_headless and
+        (init.minimal.environ.containsUnempty(allocator, "PS5_MAC_VIDEO") catch false);
+    if (mac_cpu) {
+        if (mac_display) @import("macos/scanout.zig").attach(&emu.address_space.?);
+    } else if (selected_api == .d3d12) {
         if (enable_gpu_page_tracker) emu.address_space.?.enableGpuMemoryTracking();
         directx_renderer = try d3d12.Renderer.init(allocator, .{
             .context = &emu.address_space.?,
@@ -1711,7 +1722,9 @@ fn run(init: std.process.Init) !bool {
         }
         try out.flush();
     }
-    if ((renderer_initialized or directx_renderer != null) and window_initialized and live_threads != 0 and has_non_audio_thread) {
+    if (mac_display and has_non_audio_thread) {
+        while (emu.liveGuestThreadCount() != 0) try io.sleep(.fromMilliseconds(10), .awake);
+    } else if (!mac_cpu and (renderer_initialized or directx_renderer != null) and window_initialized and live_threads != 0 and has_non_audio_thread) {
         while (host_window.isOpen() and emu.liveGuestThreadCount() != 0) {
             try io.sleep(.fromMilliseconds(10), .awake);
         }

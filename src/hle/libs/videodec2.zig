@@ -318,6 +318,7 @@ fn publishDecodedPicture(
 /// do with this -- a headless run, a window that is not drawing -- and a title
 /// blocked forever in its decoder is worse than one whose movie runs fast.
 fn waitForPreviousPicture(target_frame_interval_ns: u64) void {
+    if (comptime builtin.os.tag != .windows) return;
     const sink = global_frame_sink orelse return;
     const target = submitted_pictures;
     var waited_ms: u32 = 0;
