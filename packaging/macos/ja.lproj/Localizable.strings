@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* Copyright (C) 2026 Artur Strazewicz */
 
+"A game thread stopped unexpectedly." = "ゲームのスレッドが予期せず停止しました。";
 "Add game…" = "ゲームを追加…";
 "Add to favorites" = "お気に入りに追加";
 "Add your first game" = "最初のゲームを追加";
@@ -21,6 +22,7 @@
 "Extracting…" = "展開中…";
 "FPS limit" = "FPS 上限";
 "Favorites" = "お気に入り";
+"GPU rendering is unavailable. The screen may stay black." = "GPU 描画には未対応のため、画面が黒いままになることがあります。";
 "Game runner" = "ゲーム実行環境";
 "Go to library" = "ライブラリへ";
 "Graphics" = "画質";

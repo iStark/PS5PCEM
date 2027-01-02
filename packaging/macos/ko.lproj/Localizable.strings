@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* Copyright (C) 2026 Artur Strazewicz */
 
+"A game thread stopped unexpectedly." = "게임 스레드가 예기치 않게 중지되었습니다.";
 "Add game…" = "게임 추가…";
 "Add to favorites" = "즐겨찾기에 추가";
 "Add your first game" = "첫 게임 추가";
@@ -21,6 +22,7 @@
 "Extracting…" = "압축 푸는 중…";
 "FPS limit" = "FPS 제한";
 "Favorites" = "즐겨찾기";
+"GPU rendering is unavailable. The screen may stay black." = "GPU 렌더링을 지원하지 않아 화면이 계속 검게 보일 수 있습니다.";
 "Game runner" = "게임 실행 프로그램";
 "Go to library" = "라이브러리로 이동";
 "Graphics" = "그래픽";

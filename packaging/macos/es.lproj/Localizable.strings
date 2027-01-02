@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* Copyright (C) 2026 Artur Strazewicz */
 
+"A game thread stopped unexpectedly." = "Un hilo del juego se detuvo de forma inesperada.";
 "Add game…" = "Añadir juego…";
 "Add to favorites" = "Añadir a favoritos";
 "Add your first game" = "Añade tu primer juego";
@@ -21,6 +22,7 @@
 "Extracting…" = "Extrayendo…";
 "FPS limit" = "Límite de FPS";
 "Favorites" = "Favoritos";
+"GPU rendering is unavailable. The screen may stay black." = "El renderizado por GPU no está disponible. La pantalla puede quedar en negro.";
 "Game runner" = "Ejecución de juegos";
 "Go to library" = "Ir a la biblioteca";
 "Graphics" = "Gráficos";

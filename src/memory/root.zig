@@ -356,10 +356,9 @@ pub const device = Range{
 
 /// Addresses exposed to title-controlled mappings.
 pub const user = Range{
-    // macOS keeps the lower host VA span unavailable to this native-x64
-    // layout. Windows and Linux can expose the console user window from
-    // 64 GiB, which is also a common explicit reservation hint from titles.
-    .start = if (builtin.os.tag == .macos) 0x70_0000_0000 else 0x10_0000_0000,
+    // Unreal passes the console user boundary as an explicit hint, including
+    // on macOS. Darwin's main image is below the system-managed window.
+    .start = 0x10_0000_0000,
     .end = 0xfc_0000_0000,
 };
 
@@ -3076,7 +3075,11 @@ fn hostDecommit(address: u64, size: u64) Error!void {
                 if (status != .SUCCESS) return Error.HostDecommitFailed;
             }
         },
-        .linux, .macos => {
+        // Darwin's MADV_DONTNEED may preserve dirty bytes. Replace only the
+        // pages being released inside our reservation with fresh anonymous
+        // no-access pages, just as when detaching shared backing.
+        .macos => try hostUnmapBacking(address, size),
+        .linux => {
             hostProtect(address, size, .none) catch return Error.HostDecommitFailed;
             const pointer: [*]align(std.heap.page_size_min) u8 = @ptrFromInt(address);
             std.posix.madvise(pointer, @intCast(size), std.posix.MADV.DONTNEED) catch {};
@@ -3399,11 +3402,7 @@ test "guest windows match the native layout" {
     try testing.expectEqual(@as(u64, 0x0f_c000_0000), system_reserved.end);
     try testing.expectEqual(@as(u64, 0x0f_e000_0000), device.start);
     try testing.expectEqual(@as(u64, 0x0f_f000_0000), device.end);
-    const expected_user_start: u64 = if (builtin.os.tag == .macos)
-        0x70_0000_0000
-    else
-        0x10_0000_0000;
-    try testing.expectEqual(expected_user_start, user.start);
+    try testing.expectEqual(@as(u64, 0x10_0000_0000), user.start);
     try testing.expectEqual(@as(u64, 0xfc_0000_0000), user.end);
 }
 

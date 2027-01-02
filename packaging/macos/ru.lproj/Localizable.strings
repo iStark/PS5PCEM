@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* Copyright (C) 2026 Artur Strazewicz */
 
+"A game thread stopped unexpectedly." = "Один из потоков игры аварийно завершился.";
 "Add game…" = "Добавить игру…";
 "Add to favorites" = "Добавить в избранное";
 "Add your first game" = "Добавьте первую игру";
@@ -21,6 +22,7 @@
 "Extracting…" = "Распаковка…";
 "FPS limit" = "Ограничение FPS";
 "Favorites" = "Избранное";
+"GPU rendering is unavailable. The screen may stay black." = "Отрисовка на GPU пока недоступна. Экран может остаться чёрным.";
 "Game runner" = "Запуск игр";
 "Go to library" = "Перейти в библиотеку";
 "Graphics" = "Графика";

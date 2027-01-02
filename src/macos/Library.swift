@@ -157,6 +157,27 @@ struct LaunchOptions: Codable {
     }
 }
 
+// A guest fault report ends with a memory dump. Prefer the diagnosis and
+// the game's own error, leaving the full register state in game-run.log.
+func gameFailureSummary(_ data: Data) -> String {
+    let lines = String(decoding: data, as: UTF8.self).split(whereSeparator: \.isNewline)
+    if let fault = lines.first(where: { $0.hasPrefix("guest fault: ") }) {
+        let detail = lines.last { line in
+            (line.hasPrefix("    [stdout] ") || line.hasPrefix("    [stderr] ")) &&
+                (line.localizedCaseInsensitiveContains("failed") || line.localizedCaseInsensitiveContains("error"))
+        } ?? lines.first(where: { $0.hasPrefix("  rip ") })
+        return [fault, detail].compactMap { $0?.trimmingCharacters(in: .whitespaces) }.joined(separator: "\n")
+    }
+    return lines.suffix(3).joined(separator: "\n")
+}
+
+// A worker can fault while the main thread continues to wait for it.
+func gameThreadFailed(_ data: Data) -> Bool {
+    String(decoding: data, as: UTF8.self).split(whereSeparator: \.isNewline).contains {
+        $0.hasPrefix("[cpu thread] finished guest=") && $0.hasSuffix(" failure=GuestFault")
+    }
+}
+
 func extractionProgress(_ data: Data) -> Double? {
     for line in String(decoding: data, as: UTF8.self).split(separator: "\n").reversed() where line.hasPrefix("progress ") {
         let fields = line.split(separator: " ")

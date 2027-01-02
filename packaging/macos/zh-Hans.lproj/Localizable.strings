@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* Copyright (C) 2026 Artur Strazewicz */
 
+"A game thread stopped unexpectedly." = "游戏线程意外停止。";
 "Add game…" = "添加游戏…";
 "Add to favorites" = "添加到收藏";
 "Add your first game" = "添加第一款游戏";
@@ -21,6 +22,7 @@
 "Extracting…" = "正在解压…";
 "FPS limit" = "帧率上限";
 "Favorites" = "收藏";
+"GPU rendering is unavailable. The screen may stay black." = "暂不支持 GPU 渲染，屏幕可能一直显示黑色。";
 "Game runner" = "游戏运行程序";
 "Go to library" = "前往游戏库";
 "Graphics" = "画质";

@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* Copyright (C) 2026 Artur Strazewicz */
 
+"A game thread stopped unexpectedly." = "गेम का एक थ्रेड अचानक बंद हो गया।";
 "Add game…" = "गेम जोड़ें…";
 "Add to favorites" = "पसंदीदा में जोड़ें";
 "Add your first game" = "अपना पहला गेम जोड़ें";
@@ -21,6 +22,7 @@
 "Extracting…" = "निकाला जा रहा है…";
 "FPS limit" = "FPS सीमा";
 "Favorites" = "पसंदीदा";
+"GPU rendering is unavailable. The screen may stay black." = "GPU रेंडरिंग उपलब्ध नहीं है। स्क्रीन काली रह सकती है।";
 "Game runner" = "गेम रनर";
 "Go to library" = "लाइब्रेरी खोलें";
 "Graphics" = "ग्राफ़िक्स";

@@ -35,10 +35,18 @@ static struct sigaction previous[sizeof(signals) / sizeof(*signals)];
 static int tls_move(struct call *call, mcontext_t mc) {
     _STRUCT_X86_THREAD_STATE64 *s = &mc->__ss;
     const uint8_t *ip = (const uint8_t *)s->__rip;
-    // Do not fetch an instruction across a missing host page.
-    if (!call->size || (s->__rip & 4095) > 4096 - 9 || ip[0] != 0x64) return 0;
-    int pos = 1;
+    // Linkers pad a relaxed TLS sequence with operand-size prefixes. REX.W
+    // overrides those prefixes. Respect the 15-byte instruction limit and
+    // never read the following page while handling a fault.
+    const unsigned remaining = 4096 - (s->__rip & 4095);
+    const unsigned limit = remaining < 15 ? remaining : 15;
+    if (!call->size || limit < 8) return 0;
+    unsigned pos = 0;
+    while (pos + 9 <= limit && ip[pos] == 0x66) ++pos;
+    if (ip[pos++] != 0x64) return 0;
+    const int padded = pos > 1;
     const unsigned rex = (ip[pos] & 0xf0) == 0x40 ? ip[pos++] : 0;
+    if (pos + 7 > limit || (padded && !(rex & 8))) return 0;
     const unsigned op = ip[pos++], modrm = ip[pos++];
     if ((op != 0x8b && op != 0x89) || (rex & 3) || (modrm & 0xc7) != 4 || ip[pos++] != 0x25) return 0;
     int32_t displacement;
@@ -59,6 +67,70 @@ static int tls_move(struct call *call, mcontext_t mc) {
     }
     s->__rip += pos + 4;
     return 1;
+}
+
+static uint32_t rol32(uint32_t value, unsigned n) {
+    return (value << n) | (value >> (32 - n));
+}
+
+// Register forms of the Intel SHA-1 instructions, for x86 hosts without
+// SHA-NI. The high dword is the first word in the Intel instruction layout.
+// Snapshot both operands before writing back, including when src == dst.
+static int sha1_instruction(mcontext_t mc) {
+    const uint8_t *ip = (const uint8_t *)mc->__ss.__rip;
+    const unsigned rex = (ip[0] & 0xf0) == 0x40 ? *ip++ : 0;
+    if (ip[0] != 0x0f || (ip[3] & 0xc0) != 0xc0) return 0;
+    const int rounds = ip[1] == 0x3a && ip[2] == 0xcc;
+    if (!rounds && (ip[1] != 0x38 || ip[2] < 0xc8 || ip[2] > 0xca)) return 0;
+
+    uint8_t *xmm = (uint8_t *)&mc->__fs + offsetof(_STRUCT_X86_FLOAT_STATE64, __fpu_xmm0);
+    uint8_t *dst = xmm + 16 * (((ip[3] >> 3) & 7) | ((rex & 4) << 1));
+    const uint8_t *src = xmm + 16 * ((ip[3] & 7) | ((rex & 1) << 3));
+    uint32_t x[4], y[4], out[4];
+    memcpy(x, dst, sizeof(x));
+    memcpy(y, src, sizeof(y));
+    if (rounds) { // SHA1RNDS4, with E already added to the first message word.
+        static const uint32_t k[] = {0x5a827999, 0x6ed9eba1, 0x8f1bbcdc, 0xca62c1d6};
+        const unsigned group = ip[4] & 3;
+        uint32_t a = x[3], b = x[2], c = x[1], d = x[0], e = 0;
+        for (int i = 3; i >= 0; --i) {
+            const uint32_t f = group == 0 ? ((b & c) | (~b & d)) :
+                group == 2 ? ((b & c) | (d & (b | c))) : (b ^ c ^ d);
+            const uint32_t next = rol32(a, 5) + f + e + y[i] + k[group];
+            e = d; d = c; c = rol32(b, 30); b = a; a = next;
+        }
+        out[3] = a; out[2] = b; out[1] = c; out[0] = d;
+    } else if (ip[2] == 0xc8) { // SHA1NEXTE
+        memcpy(out, y, sizeof(out));
+        out[3] += rol32(x[3], 30);
+    } else if (ip[2] == 0xc9) { // SHA1MSG1
+        out[3] = x[3] ^ x[1]; out[2] = x[2] ^ x[0];
+        out[1] = x[1] ^ y[3]; out[0] = x[0] ^ y[2];
+    } else { // SHA1MSG2
+        for (int i = 3; i > 0; --i) out[i] = rol32(x[i] ^ y[i - 1], 1);
+        out[0] = rol32(x[0] ^ out[3], 1);
+    }
+    memcpy(dst, out, sizeof(out));
+    mc->__ss.__rip = (uintptr_t)(ip + (rounds ? 5 : 4));
+    return 1;
+}
+
+// An INSERTQ can fit in the last six bytes of a page. Give both decoders a
+// bounded window there and commit only instructions wholly inside the page.
+static int illegal_instruction(mcontext_t mc) {
+    const uint64_t ip = mc->__ss.__rip;
+    const unsigned remaining = 4096 - (ip & 4095);
+    uint8_t window[15] = {0};
+    if (remaining < sizeof(window)) {
+        memcpy(window, (const void *)ip, remaining);
+        mc->__ss.__rip = (uintptr_t)window;
+    }
+    const uint64_t start = mc->__ss.__rip;
+    const int decoded = sha1_instruction(mc) || emulate_illegal(&mc->__ss.__rip, &mc->__fs.__fpu_xmm0);
+    const uint64_t length = mc->__ss.__rip - start;
+    const int ok = decoded && length <= remaining;
+    mc->__ss.__rip = ok ? ip + length : ip;
+    return ok;
 }
 
 static void handle(int sig, siginfo_t *info, void *context) {
@@ -83,8 +155,7 @@ static void handle(int sig, siginfo_t *info, void *context) {
         return;
     }
     if ((access && ip && !(error & 16) && tls_move(call, mc)) ||
-        (sig == SIGILL && ip && (ip & 4095) <= 4096 - 15 &&
-         emulate_illegal(&mc->__ss.__rip, &mc->__fs.__fpu_xmm0))) {
+        (sig == SIGILL && ip && illegal_instruction(mc))) {
         memcpy(saved, mc, sizeof(state));
         return;
     }

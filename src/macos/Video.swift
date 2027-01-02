@@ -6,7 +6,9 @@ import SwiftUI
 // Only the app and its child own these sockets. No server, persistent frame
 // files or global port names are needed when two copies of the app run.
 struct VideoStream {
-    let reader: FileHandle
+    // Both the frame task and the keyboard view use this end of the socket.
+    // The view can release its keys after EOF. Let the last owner close it.
+    private let endpoint: FileHandle
     let writer: FileHandle
 
     init() throws {
@@ -14,22 +16,24 @@ struct VideoStream {
         guard socketpair(AF_UNIX, SOCK_STREAM, 0, &sockets) == 0 else {
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
-        var enabled: Int32 = 1
-        setsockopt(sockets[0], SOL_SOCKET, SO_NOSIGPIPE, &enabled, socklen_t(MemoryLayout<Int32>.size))
-        reader = FileHandle(fileDescriptor: sockets[0], closeOnDealloc: true)
+        endpoint = FileHandle(fileDescriptor: sockets[0], closeOnDealloc: true)
         writer = FileHandle(fileDescriptor: sockets[1], closeOnDealloc: true)
+        var enabled: Int32 = 1
+        guard setsockopt(sockets[0], SOL_SOCKET, SO_NOSIGPIPE, &enabled, socklen_t(MemoryLayout<Int32>.size)) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
     }
 
     func sendKey(_ key: UInt8) {
         var event = key
-        _ = Darwin.send(reader.fileDescriptor, &event, 1, MSG_DONTWAIT)
+        _ = Darwin.send(endpoint.fileDescriptor, &event, 1, MSG_DONTWAIT)
     }
 
     private func read(_ count: Int) throws -> Data? {
         var data = Data()
         data.reserveCapacity(count)
         while data.count < count {
-            guard let part = try reader.read(upToCount: count - data.count), !part.isEmpty else { return nil }
+            guard let part = try endpoint.read(upToCount: count - data.count), !part.isEmpty else { return nil }
             data.append(part)
         }
         return data

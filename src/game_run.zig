@@ -440,11 +440,13 @@ fn run(init: std.process.Init) !bool {
     const allocator = std.heap.smp_allocator;
 
     var stderr_buffer: [2048]u8 = undefined;
-    var stderr_writer = std.Io.File.stderr().writer(io, &stderr_buffer);
+    // The launcher gives both streams the same log file. Positional writers
+    // each start at offset zero and overwrite guest output and diagnostics.
+    var stderr_writer = std.Io.File.stderr().writerStreaming(io, &stderr_buffer);
     const stderr = &stderr_writer.interface;
 
     var stdout_buffer: [2048]u8 = undefined;
-    var stdout_writer = std.Io.File.stdout().writer(io, &stdout_buffer);
+    var stdout_writer = std.Io.File.stdout().writerStreaming(io, &stdout_buffer);
     const out = &stdout_writer.interface;
 
     const args = try init.minimal.args.toSlice(startup_arena);

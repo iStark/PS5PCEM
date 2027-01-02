@@ -58,6 +58,7 @@ final class Launcher: ObservableObject {
     @Published private(set) var extracting = false
     @Published private(set) var frame: CGImage?
     @Published private(set) var frameRate: Int?
+    @Published private(set) var threadFailed = false
     private(set) var gameVideo: VideoStream?
     private var child: Process?
     private var cancelled = false
@@ -267,6 +268,7 @@ final class Launcher: ObservableObject {
                 self.gameVideo = nil
                 self.frame = nil
                 self.frameRate = nil
+                self.threadFailed = false
                 self.extracting = false
                 self.progress = nil
                 if self.cancelled { return }
@@ -277,10 +279,10 @@ final class Launcher: ObservableObject {
                     if output == nil, let reader = try? FileHandle(forReadingFrom: log) {
                         defer { try? reader.close() }
                         if let end = try? reader.seekToEnd() {
-                            try? reader.seek(toOffset: end > 4096 ? end - 4096 : 0)
-                            if let bytes = try? reader.read(upToCount: 4096) {
-                                let last = String(decoding: bytes, as: UTF8.self).split(separator: "\n").suffix(3)
-                                self.errorMessage? += "\n\n" + last.joined(separator: "\n").prefix(450)
+                            let limit = 64 * 1024
+                            try? reader.seek(toOffset: end > limit ? end - UInt64(limit) : 0)
+                            if let bytes = try? reader.read(upToCount: limit) {
+                                self.errorMessage? += "\n\n" + gameFailureSummary(bytes).prefix(450)
                             }
                         }
                     }
@@ -298,7 +300,6 @@ final class Launcher: ObservableObject {
         if let video {
             try? video.writer.close()
             Task.detached(priority: .userInitiated) { [weak self] in
-                defer { try? video.reader.close() }
                 var count = 0
                 var start = ProcessInfo.processInfo.systemUptime
                 while let image = try? video.next() {
@@ -311,19 +312,28 @@ final class Launcher: ObservableObject {
                 }
             }
         }
-        if extracting {
+        if extracting || video != nil {
             Task {
-                // Sample only the tail, even for an archive with millions of entries.
+                // Only sample a changed tail. Games may keep running after
+                // a worker fault, so the termination handler alone is insufficient.
                 guard let reader = try? FileHandle(forReadingFrom: log) else { return }
                 defer { try? reader.close() }
+                let limit = extracting ? 4096 : 64 * 1024
+                var previousSize: UInt64 = 0
                 while child === process {
-                    if let size = try? reader.seekToEnd() {
-                        try? reader.seek(toOffset: size > 4096 ? size - 4096 : 0)
-                        if let data = try? reader.read(upToCount: 4096), let fraction = extractionProgress(data) {
-                            progress = fraction
+                    if let size = try? reader.seekToEnd(), size != previousSize {
+                        previousSize = size
+                        try? reader.seek(toOffset: size > limit ? size - UInt64(limit) : 0)
+                        if let data = try? reader.read(upToCount: limit) {
+                            if extracting {
+                                if let fraction = extractionProgress(data) { progress = fraction }
+                            } else if gameThreadFailed(data) {
+                                threadFailed = true
+                                return
+                            }
                         }
                     }
-                    try? await Task.sleep(nanoseconds: 250_000_000)
+                    try? await Task.sleep(nanoseconds: extracting ? 250_000_000 : 1_000_000_000)
                 }
             }
         }

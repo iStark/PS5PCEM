@@ -60,20 +60,26 @@ An optional custom executable can be selected in **Settings** (⌘,).
 Clear the override to restore the bundled runner.
 
 The runner loads decrypted executables and their modules, dispatches guest
-threads and handles common thread-local memory accesses on macOS. The
-launcher can display guest-written SDR VideoOut buffers. The runner sends
-RGBA frames over a private socket, with the original output streams going
+threads and handles common thread-local memory accesses on macOS. It also
+emulates register forms of the Intel SHA-1 instructions when the host
+processor lacks them. The launcher can display guest-written SDR VideoOut
+buffers. The runner sends RGBA frames over a private socket, with the original output streams going
 to the log. This path does not execute GPU draw or compute commands.
-Games that require Vulkan or DirectX rendering cannot display normal gameplay.
+Games that depend on GPU rendering can submit a black frame and continue
+running without a visible menu. Use **Stop** to return to the library.
 The game window forwards WASD for the left stick, the arrow keys for the
 directional pad, Space for Cross, E for Circle, F for Square, Q for Triangle
 and Return for Options. Switching windows releases held keys. Audio, physical
 controllers and compatibility with commercial titles have not been verified.
-The automated launch test runs a small x86-64 program that reads thread-local
-memory and returns 42.
+The automated launch test runs a small x86-64 program that submits a
+two-pixel frame, reads thread-local memory, checks SHA-1 and INSERTQ
+instructions, and returns 42.
 
 The app keeps library paths and preferences in macOS user defaults under
 `com.ps5pcem.launcher`. **Data folder** opens
 `~/Library/Application Support/PS5PCEM/`, the working directory for the
-runner. Each operation replaces its previous `game-run.log` or
+runner. If the process exits with an error, the launcher shows a short
+diagnosis and the log path. If a game thread faults while the process
+continues running, the status area warns you and **Stop** stays available.
+Each operation replaces its previous `game-run.log` or
 `extraction.log` there.

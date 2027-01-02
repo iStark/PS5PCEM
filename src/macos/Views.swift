@@ -219,11 +219,22 @@ struct LauncherView: View {
                     Text(progress, format: .percent).monospacedDigit()
                 } else if model.frame == nil { ProgressView().controlSize(.small) }
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(model.extracting ? model.text("Extracting…") : model.text("Running"))
-                        .font(.headline)
+                    if model.threadFailed {
+                        Text(model.text("A game thread stopped unexpectedly."))
+                            .font(.headline).foregroundStyle(.orange)
+                    } else {
+                        Text(model.extracting ? model.text("Extracting…") : model.text("Running"))
+                            .font(.headline)
+                    }
                     Text(running).foregroundStyle(muted).lineLimit(1)
                 }
                 Spacer()
+                if model.gameVideo != nil && !model.threadFailed {
+                    Label(model.text("GPU rendering is unavailable. The screen may stay black."), systemImage: "info.circle")
+                        .font(.caption).foregroundStyle(muted)
+                        .frame(maxWidth: 250, alignment: .leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
                 Button(model.text("Stop"), action: model.stop).buttonStyle(ActionStyle())
             } else if let game = model.selected {
                 VStack(alignment: .leading, spacing: 4) {

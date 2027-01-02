@@ -5124,6 +5124,10 @@ test "public DCB publishes exactly one completion class" {
     try testing.expectEqual(CompletionKind.dcb, pending_completions[pending_completion_head].kind);
 }
 
+// Keep the compact test addresses inside the guest window on every host.
+// The 4–8 GiB span can contain the Mach-O image and native heap on macOS.
+const test_compact_base: u64 = 0x2_0000_0000;
+
 test "compact GPU label address resolves into submitted CPU arena" {
     reset();
     defer reset();
@@ -5136,10 +5140,7 @@ test "compact GPU label address resolves into submitted CPU arena" {
 
     const cpu_address = @intFromPtr(&arena[7]);
     const cpu_high = cpu_address & 0xffff_ffff_0000_0000;
-    const other_high: u64 = if (cpu_high == 0x0000_0001_0000_0000)
-        0x0000_0002_0000_0000
-    else
-        0x0000_0001_0000_0000;
+    const other_high: u64 = if (cpu_high == test_compact_base) 0x3_0000_0000 else test_compact_base;
     const gpu_address = other_high | (cpu_address & 0xffff_ffff);
     const value: u32 = 0x1234_5678;
     try testing.expect(writeGuestMemory(null, gpu_address, std.mem.asBytes(&value)));
@@ -5159,7 +5160,7 @@ test "compact command aliases reject released backing without reviving older are
     defer memory.attachAddressSpace(null);
     const older_address = 0x2012340000;
     const newer_address = 0x3012340000;
-    const compact_address = 0x11234001c;
+    const compact_address = test_compact_base + 0x1234_001c;
     const page = guest_address_space.page_size;
     try address_space.mapFixed(older_address, page, .read_write, .private, null);
     try address_space.mapFixed(newer_address, page, .read_write, .private, null);
@@ -5210,8 +5211,9 @@ test "full guest addresses win over matching command arena low bits" {
     try testing.expectEqual(@as(u32, 0xc00e1000), arena[7]);
     // Uncommitted compact addresses still resolve the arena, even when the
     // logical address-space reservation covers them.
-    try address_space.reserveFixed(0x112340000, page);
-    try testing.expect(readGuestMemory(null, 0x11234001c, std.mem.asBytes(&word)));
+    const compact_page = test_compact_base + 0x1234_0000;
+    try address_space.reserveFixed(compact_page, page);
+    try testing.expect(readGuestMemory(null, compact_page + 28, std.mem.asBytes(&word)));
     try testing.expectEqual(@as(u32, 0xc00e1000), word);
 }
 

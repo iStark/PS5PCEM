@@ -3650,8 +3650,10 @@ test "large hinted user reservation leaves room for a later window" {
 
     // Unreal's libc bootstrap reserves a large arena at the native user-area
     // boundary and then searches from the same hint for a much smaller window.
+    // Jusant supplies this literal address, independent of the host layout.
+    const user_hint: u64 = 0x10_0000_0000;
     const arena_size: u64 = 0x80_0000_0000;
-    var arena = memory.user.start;
+    var arena = user_hint;
     try testing.expectEqual(
         errno.ok,
         sceKernelReserveVirtualRange(&arena, arena_size, 0, 0x20_0000),
@@ -3664,7 +3666,7 @@ test "large hinted user reservation leaves room for a later window" {
     try testing.expect(arena + arena_size <= memory.user.end);
 
     const window_size: u64 = 0x400_0000;
-    var window = memory.user.start;
+    var window = user_hint;
     try testing.expectEqual(
         errno.ok,
         sceKernelReserveVirtualRange(&window, window_size, 0, page_size),

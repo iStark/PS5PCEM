@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* Copyright (C) 2026 Artur Strazewicz */
 
+"A game thread stopped unexpectedly." = "Oyunun bir iş parçacığı beklenmedik şekilde durdu.";
 "Add game…" = "Oyun ekle…";
 "Add to favorites" = "Favorilere ekle";
 "Add your first game" = "İlk oyununu ekle";
@@ -21,6 +22,7 @@
 "Extracting…" = "Çıkarılıyor…";
 "FPS limit" = "FPS sınırı";
 "Favorites" = "Favoriler";
+"GPU rendering is unavailable. The screen may stay black." = "GPU ile görüntü oluşturma desteklenmiyor. Ekran siyah kalabilir.";
 "Game runner" = "Oyun çalıştırıcı";
 "Go to library" = "Kütüphaneye git";
 "Graphics" = "Grafik";

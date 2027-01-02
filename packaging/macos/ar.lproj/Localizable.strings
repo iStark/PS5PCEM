@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* Copyright (C) 2026 Artur Strazewicz */
 
+"A game thread stopped unexpectedly." = "توقف أحد مسارات تنفيذ اللعبة بشكل غير متوقع.";
 "Add game…" = "إضافة لعبة…";
 "Add to favorites" = "إضافة إلى المفضلة";
 "Add your first game" = "أضف لعبتك الأولى";
@@ -21,6 +22,7 @@
 "Extracting…" = "جارٍ الاستخراج…";
 "FPS limit" = "حد الإطارات في الثانية";
 "Favorites" = "المفضلة";
+"GPU rendering is unavailable. The screen may stay black." = "عرض الرسومات عبر معالج الرسومات غير متاح. قد تبقى الشاشة سوداء.";
 "Game runner" = "مشغّل الألعاب";
 "Go to library" = "انتقل إلى المكتبة";
 "Graphics" = "الرسومات";

@@ -3502,10 +3502,15 @@ fn ajmFinalize(context: u32) callconv(abi.guest) i32 {
     return errno.ok;
 }
 
+// Some audio engines register module 0x0e alongside ATRAC9 and Opus at
+// startup, even when they never create an instance of it. Track its
+// lifetime per context. Instance creation still requires a real decoder.
+const ajm_registration_only_module: u32 = 0x0e;
+
 fn ajmModuleRegister(context: u32, codec: u32, reserved: i64) callconv(abi.guest) i32 {
     _ = reserved;
     const context_index = ajmContextIndex(context) orelse return ajm_error_invalid_context;
-    if (!ajm_codec.isSupported(codec)) return ajm_error_codec_not_supported;
+    if (codec != ajm_registration_only_module and !ajm_codec.isSupported(codec)) return ajm_error_codec_not_supported;
     ajm_mutex.lock();
     defer ajm_mutex.unlock();
     if (!ajm_contexts[context_index]) return ajm_error_invalid_context;
@@ -4882,6 +4887,24 @@ test "AJM accepts MPEG-4 AAC and Opus instances" {
     try std.testing.expect(aac != 0);
     try std.testing.expect(opus != 0);
     try std.testing.expectEqual(ajm_error_codec_not_supported, ajmModuleRegister(context, 3, 0));
+}
+
+test "AJM tracks module 0x0e without advertising a decoder" {
+    reset();
+    var context: u32 = 0;
+    try std.testing.expectEqual(errno.ok, ajmInitialize(0, &context));
+    defer _ = ajmFinalize(context);
+    const index = ajmContextIndex(context).?;
+    for ([_]u32{ ajm_codec.codec_atrac9, ajm_codec.codec_opus, 0x0e }) |codec| {
+        try std.testing.expectEqual(errno.ok, ajmModuleRegister(context, codec, 0));
+        try std.testing.expect(ajm_modules[index][codec]);
+    }
+    var instance: u32 = 0;
+    try std.testing.expectEqual(ajm_error_codec_not_supported, ajmInstanceCreate(context, 0x0e, 0, &instance));
+    try std.testing.expectEqual(@as(u32, 0), instance);
+    try std.testing.expectEqual(errno.ok, ajmModuleUnregister(context, 0x0e));
+    try std.testing.expect(!ajm_modules[index][0x0e]);
+    try std.testing.expect(ajm_modules[index][ajm_codec.codec_opus]);
 }
 
 test "AJM split decode joins input and scatters actual output" {

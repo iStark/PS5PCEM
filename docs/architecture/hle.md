@@ -463,8 +463,9 @@ for contiguous and split-buffer jobs. Initialize, codec-info, gapless, stream
 byte counts, decoded-frame counts, and total sample sidebands are preserved.
 ATRAC9 output supports signed 16-bit, signed 32-bit, float, and planar layouts.
 MPEG-4 AAC (`codec 2`) decodes ADTS, raw, and SAF jobs through FAAD2, and Opus
-(`codec 24`) decodes packets through libopus; unknown AJM codecs are still
-rejected instead of being reported as successful silent PCM. The legacy
+(`codec 24`) decodes packets through libopus. AJM tracks registration of
+module `0x0e` for engines that register it during startup. Creating an
+instance still requires an implemented decoder. The legacy
 `libSceAudiodec` path implements library init/term, checked decoder
 create/delete/reset, codec metadata, and real ATRAC9, MP3, and MPEG-4 AAC
 decode through the shared codec backend. FSB-backed fallback

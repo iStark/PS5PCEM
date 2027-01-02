@@ -46,9 +46,19 @@ fn videoTestImage(allocator: std.mem.Allocator) !elf.TestImage {
         "\x4c\x8d\x0d\xca\x31\x00\x00\x6a\x00\x6a\x00\xff\x15\xc8\x2f\x00\x00" ++
         // sceVideoOutSubmitFlip(1, 0, 0, 0).
         "\x48\x83\xc4\x10\xbf\x01\x00\x00\x00\x31\xf6\x31\xd2\x31\xc9\xff\x15\xbb\x2f\x00\x00" ++
-        // Restore the stack, read guest FS:[0] and return 42.
-        "\x48\x83\xc4\x08\x64\x48\x8b\x04\x25\x00\x00\x00\x00\xb8\x2a\x00\x00\x00\xc3";
-    const text = "\x00" ** 0x1000 ++ code;
+        // The linker can pad a relaxed FS:[0] load, as in Jusant.
+        "\x48\x83\xc4\x08\x66\x66\x66\x64\x48\x8b\x04\x25\x00\x00\x00\x00" ++
+        // Start XMM0 at zero and XMM8 at all ones. Run SHA1MSG1, SHA1MSG2,
+        // SHA1NEXTE and SHA1RNDS4, exercising both REX register extensions.
+        "\x66\x0f\xef\xc0\x66\x45\x0f\x76\xc0" ++
+        "\x41\x0f\x38\xc9\xc0\x44\x0f\x38\xca\xc0\x44\x0f\x38\xc8\xc0\x41\x0f\x3a\xcc\xc0\x00" ++
+        // Check the high dword of XMM0 against 0x7404432e.
+        "\x66\x0f\x70\xc0\xff\x66\x0f\x7e\xc0\x3d\x2e\x43\x04\x74\x74\x02\x0f\x0b";
+    // Place INSERTQ xmm0, xmm0, 8, 8 at the very end of a host page.
+    // Duplicating the low byte gives 0x74042e2e. Return 42 on success.
+    const insertq = "\xf2\x0f\x78\xc0\x08\x08";
+    const text = "\x00" ** 0x1000 ++ code ++ "\x90" ** (0x1000 - code.len - insertq.len) ++ insertq ++
+        "\x66\x0f\x7e\xc0\x3d\x2e\x2e\x04\x74\x74\x02\x0f\x0b\xb8\x2a\x00\x00\x00\xc3";
     // Writable segment at 0x4000. Import slots at +0, buffer at +0x100,
     // a linear 2x1 buffer attribute at +0x200 and red/green pixels at +0x300.
     var data = [_]u8{0} ** 0x308;

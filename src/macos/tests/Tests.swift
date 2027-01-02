@@ -27,6 +27,8 @@ struct LauncherTests {
         precondition(model.games.isEmpty && model.canLaunch && model.options.runner.isEmpty && model.language == .english)
         let keys = Set(LauncherLanguage.russian.translations(in: bin).keys)
         precondition(keys.contains("Language") && keys.contains("Launch") && LauncherLanguage.allCases.count == 12)
+        precondition(keys.contains("GPU rendering is unavailable. The screen may stay black."))
+        precondition(keys.contains("A game thread stopped unexpectedly."))
         for language in LauncherLanguage.allCases where language != .english {
             let translations = language.translations(in: bin)
             precondition(Set(translations.keys) == keys && translations.values.allSatisfy { !$0.isEmpty })
@@ -70,6 +72,19 @@ struct LauncherTests {
         model.errorMessage = nil
         precondition(extractionProgress(Data("progress 5 10\nprogress 6 10\n".utf8)) == 0.6)
         precondition(extractionProgress(Data("progress 1 0\n".utf8)) == nil)
+        let report = """
+        guest fault: access through a null pointer
+          rip         0x1234 eboot.bin+0x34
+          guest diagnostics
+            [stdout] sceKernelReserveVirtualRange failed with error code: 0x8002000c
+          file-code: 00 01 02
+        guest execution stopped: GuestFault
+        """
+        let summary = gameFailureSummary(Data(report.utf8))
+        precondition(summary.contains("sceKernelReserveVirtualRange failed") && !summary.contains("file-code"))
+        let worker = "[cpu thread] finished guest=0x1 host=2 name=RenderThread 0 result=0x0 exit_requested=false failure="
+        precondition(gameThreadFailed(Data((worker + "GuestFault\nmore log output").utf8)))
+        precondition(!gameThreadFailed(Data((worker + "none\n").utf8)))
 
         model.toggleFavorite(extracted)
         model.load([archive, output, archive])
@@ -81,7 +96,13 @@ struct LauncherTests {
 
         for game in [extracted, zar] {
             model.launch(game)
+            let keyboard = GameKeyboard.KeyView()
+            keyboard.stream = model.gameVideo
+            precondition(keyboard.stream != nil)
             try await idle(model)
+            // SwiftUI can detach the view after the child and frame reader exit.
+            keyboard.viewDidMoveToWindow()
+            precondition(keyboard.resignFirstResponder())
             let log = try String(contentsOf: home.appendingPathComponent("game-run.log"), encoding: .utf8)
             precondition(model.errorMessage == nil && log.contains("guest process returned 0x2a"), log)
         }
@@ -101,16 +122,18 @@ struct LauncherTests {
         precondition(frame?.width == 2 && frame?.height == 1 && frame?.bytesPerRow == 8)
         let pixels = frame?.dataProvider?.data as Data?
         precondition(pixels == Data([255, 0, 0, 255, 0, 255, 0, 255]))
-        try video.reader.close()
         child.waitUntilExit()
         precondition(child.terminationStatus == 0)
+        let eof = try video.next()
+        precondition(eof == nil)
+        video.sendKey(0)
 
         let invalidVideo = try VideoStream()
         try invalidVideo.writer.write(contentsOf: Data(repeating: 255, count: 8))
         try invalidVideo.writer.close()
         let invalidFrame = try invalidVideo.next()
         precondition(invalidFrame == nil)
-        try invalidVideo.reader.close()
+        invalidVideo.sendKey(0)
 
         // Use an actual child process to check argv boundaries, cwd and environment.
         let runner = root.appendingPathComponent("test runner")

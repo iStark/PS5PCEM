@@ -59,6 +59,17 @@ pub fn sleepMicroseconds(microseconds: u64) void {
     if (microseconds == 0) return;
     switch (comptime builtin.os.tag) {
         .windows => if (!windows.waitHighResolution(microseconds)) windows.delay(microseconds),
+        .macos => {
+            var request = std.c.timespec{
+                .sec = @intCast(microseconds / std.time.us_per_s),
+                .nsec = @intCast((microseconds % std.time.us_per_s) * std.time.ns_per_us),
+            };
+            var remaining: std.c.timespec = undefined;
+            while (std.c.nanosleep(&request, &remaining) != 0) {
+                if (std.c.errno(-1) != .INTR) break;
+                request = remaining;
+            }
+        },
         .linux => {
             var request = std.os.linux.timespec{
                 .sec = @intCast(microseconds / std.time.us_per_s),
