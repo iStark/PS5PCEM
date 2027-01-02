@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Artur Strazewicz
 
-import Foundation
+import AppKit
 
 @main @MainActor
 struct LauncherTests {
@@ -25,11 +25,27 @@ struct LauncherTests {
         let home = root.appendingPathComponent("App data")
         let model = Launcher(bin: bin, home: home, store: store)
         precondition(model.games.isEmpty && model.canLaunch && model.options.runner.isEmpty && model.language == .english)
+        // Inspect the window's native items even on Macs without a Touch Bar.
+        let app = NSApplication.shared
+        let window = NSWindow(contentRect: .zero, styleMask: .borderless, backing: .buffered, defer: true)
+        let previous = NSTouchBar()
+        window.touchBar = previous
+        let controls = LauncherTouchBar.Attachment(frame: .zero)
+        controls.update(model)
+        window.contentView?.addSubview(controls)
+        guard let bar = window.touchBar, bar.defaultItemIdentifiers.count == 3,
+              let logo = bar.item(forIdentifier: bar.defaultItemIdentifiers[0])?.view as? NSImageView,
+              let add = bar.item(forIdentifier: bar.defaultItemIdentifiers[1]) as? NSButtonTouchBarItem,
+              let play = bar.item(forIdentifier: bar.defaultItemIdentifiers[2]) as? NSButtonTouchBarItem else {
+            preconditionFailure("Missing Touch Bar items")
+        }
+        precondition(logo.image != nil && logo.fittingSize.height <= 30)
+        precondition(add.isEnabled && !play.isEnabled && add.action != nil && add.target === controls)
         let frameworks = bin.deletingLastPathComponent().appendingPathComponent("Frameworks")
         precondition(files.fileExists(atPath: frameworks.appendingPathComponent("libMoltenVK.dylib").path))
         precondition(model.options.useMoltenVK)
         let keys = Set(LauncherLanguage.russian.translations(in: bin).keys)
-        precondition(keys.contains("Language") && keys.contains("Launch") && LauncherLanguage.allCases.count == 12)
+        precondition(keys.contains("Language") && keys.contains("Add game…") && keys.contains("Launch") && LauncherLanguage.allCases.count == 12)
         precondition(keys.contains("Some games may show a black screen."))
         precondition(keys.contains("Use MoltenVK (experimental)"))
         precondition(keys.contains("A game thread stopped unexpectedly."))
@@ -50,6 +66,7 @@ struct LauncherTests {
 
         let output = root.appendingPathComponent("Тестовая игра")
         model.extract(archive, to: output)
+        precondition(!model.canAddGames && !model.canLaunchSelection)
         try await idle(model)
         precondition(model.errorMessage == nil && model.games.count == 1, model.errorMessage ?? "No extracted title")
         let binary = output.appendingPathComponent("eboot.bin")
@@ -59,6 +76,8 @@ struct LauncherTests {
         for language in LauncherLanguage.allCases {
             model.language = language
             try await idle(model)
+            controls.update(model)
+            precondition(add.title == model.text("Add game…") && play.title == model.text("Launch"))
             precondition(model.games[0].title == (language == .russian ? "Пример" : "Fixture"))
             precondition(store.integer(forKey: "language") == language.rawValue)
             precondition((model.text("Launch") == "Launch") == (language == .english))
@@ -92,10 +111,17 @@ struct LauncherTests {
 
         model.toggleFavorite(extracted)
         model.load([archive, output, archive])
+        precondition(!model.canAddGames && !model.canLaunchSelection)
         try await idle(model)
         precondition(model.games.count == 2 && model.selected?.id == zar.id)
         model.section = .favorites
         precondition(model.visible.map(\.id) == [extracted.id])
+        precondition(model.canAddGames && model.canLaunchSelection && model.selected?.id == extracted.id)
+        model.search = "no matching game"
+        precondition(!model.canLaunchSelection)
+        model.search = ""
+        model.section = .settings
+        precondition(!model.canLaunchSelection)
         model.section = .library
 
         for game in [extracted, zar] {
@@ -162,7 +188,11 @@ struct LauncherTests {
         try files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: runner.path)
         model.options = LaunchOptions(runner: runner.path, fps: 60, resolution: 2160, speed: false, sound: false, showFPS: true)
         for game in [extracted, zar] {
-            model.launch(game)
+            model.selection = game.id
+            controls.update(model)
+            precondition(play.isEnabled && app.sendAction(play.action!, to: play.target, from: play))
+            controls.update(model)
+            precondition(!play.isEnabled)
             try await idle(model)
             precondition(model.errorMessage == nil, model.errorMessage ?? "")
             let text = try String(contentsOf: home.appendingPathComponent("arguments"), encoding: .utf8)
@@ -208,5 +238,9 @@ struct LauncherTests {
         restored.reload()
         try await idle(restored)
         precondition(restored.games[0].executable == nil && restored.games[1].executable != nil)
+        restored.selection = restored.games[0].id
+        precondition(!restored.canLaunchSelection)
+        controls.removeFromSuperview()
+        precondition(window.touchBar === previous)
     }
 }

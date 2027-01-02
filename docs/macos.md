@@ -88,6 +88,9 @@ verifies the received pixels.
 ## Running a game
 
 Select an entry and click **Launch**, press Return or double-click it.
+On a MacBook Pro with a Touch Bar, the launcher shows the PS5PCEM icon,
+**Add game…** and **Launch**. Launch uses the highlighted game in the
+library or favorites, including when you filter the list with search.
 **Stop** ends the child process. The launcher passes the folder and
 executable as separate arguments or streams a ZAR archive directly.
 An optional custom executable can be selected in **Settings** (⌘,).

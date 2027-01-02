@@ -18,7 +18,7 @@ struct LauncherApp: App {
         .commands {
             CommandGroup(replacing: .newItem) {
                 Button(model.text("Add game…"), action: model.chooseGames).keyboardShortcut("o")
-                    .disabled(model.scanning || model.extracting)
+                    .disabled(!model.canAddGames)
                 Button(model.text("Extract archive…"), action: model.chooseArchive).keyboardShortcut("e")
                     .disabled(model.scanning || model.running != nil)
                 Button(model.text("Refresh library"), action: model.reload).keyboardShortcut("r")

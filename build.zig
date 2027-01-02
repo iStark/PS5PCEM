@@ -1083,6 +1083,7 @@ fn addMacLauncher(b: *std.Build, archive_path: *std.Build.Module, game_run: *std
         "VERSION",                    "LICENSE",                  "assets/branding/ps5pcem-icon-source.png",
         "packaging/macos/Info.plist", "src/macos/Library.swift",  "src/macos/App.swift",
         "src/macos/Video.swift",      "src/macos/Launcher.swift", "src/macos/Views.swift",
+        "src/macos/TouchBar.swift",
     }) |input| assemble.addFileInput(b.path(input));
 
     for ([_][]const u8{ "ru", "de", "fr", "zh-Hans", "es", "ar", "pt-BR", "tr", "ja", "hi", "ko" }) |language|
@@ -1140,7 +1141,7 @@ fn addMacLauncher(b: *std.Build, archive_path: *std.Build.Module, game_run: *std
     b.step("launcher", "Open the PS5PCEM launcher").dependOn(&open.step);
 
     const swift = b.addSystemCommand(&.{ "/usr/bin/xcrun", "swiftc", "-parse-as-library" });
-    for ([_][]const u8{ "Library.swift", "Launcher.swift", "Video.swift", "tests/Tests.swift" }) |source|
+    for ([_][]const u8{ "Library.swift", "Launcher.swift", "Video.swift", "TouchBar.swift", "tests/Tests.swift" }) |source|
         swift.addFileArg(b.path(b.fmt("src/macos/{s}", .{source})));
     swift.addArg("-o");
     const paths = b.addOptions();

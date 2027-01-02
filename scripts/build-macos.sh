@@ -42,7 +42,7 @@ lipo "$bin/game-run" -verify_arch x86_64
 sdk=$(xcrun --sdk macosx --show-sdk-path)
 for arch in x86_64 arm64; do
     xcrun swiftc -sdk "$sdk" -target "$arch-apple-macosx13.0" -O -whole-module-optimization \
-        -module-name PS5PCEM src/macos/{App,Library,Launcher,Video,Views}.swift -o "$work/$arch"
+        -module-name PS5PCEM src/macos/{App,Library,Launcher,Video,TouchBar,Views}.swift -o "$work/$arch"
 done
 lipo -create "$work/x86_64" "$work/arm64" -output "$bin/PS5PCEM"
 for name in pkgextractor zar-info PS5PCEM; do

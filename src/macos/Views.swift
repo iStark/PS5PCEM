@@ -62,6 +62,7 @@ struct LauncherView: View {
         .frame(minWidth: 880, minHeight: 575)
         .background(canvasColor.ignoresSafeArea())
         .background {
+            LauncherTouchBar(model: model).frame(width: 0, height: 0)
             if model.section != .settings, let stream = model.gameVideo {
                 GameKeyboard(stream: stream)
             }
@@ -77,7 +78,7 @@ struct LauncherView: View {
             }
         }
         .dropDestination(for: URL.self) { urls, _ in
-            guard !model.scanning, !model.extracting, !urls.isEmpty, urls.allSatisfy(\.isFileURL) else { return false }
+            guard model.canAddGames, !urls.isEmpty, urls.allSatisfy(\.isFileURL) else { return false }
             if urls.count == 1, ["pkg", "ffpfsc"].contains(urls[0].pathExtension.lowercased()) {
                 guard model.running == nil else { return false }
                 DispatchQueue.main.async { model.extract(urls[0]) }
@@ -168,7 +169,7 @@ struct LauncherView: View {
                 }.pickerStyle(.segmented).labelsHidden().frame(width: 76)
                 Button(action: model.chooseGames) { Image(systemName: "plus").frame(width: 10) }
                     .buttonStyle(ActionStyle(primary: true)).help(model.text("Add game…"))
-                    .disabled(model.scanning || model.extracting)
+                    .disabled(!model.canAddGames)
             }
         }
         .padding(.horizontal, 28).padding(.top, 39).padding(.bottom, 23)
@@ -195,7 +196,7 @@ struct LauncherView: View {
                         .frame(maxWidth: 375).lineSpacing(3)
                     Button(action: model.chooseGames) { Label(model.text("Add game…"), systemImage: "plus") }
                         .buttonStyle(ActionStyle(primary: true)).padding(.top, 10)
-                        .disabled(model.scanning || model.extracting)
+                        .disabled(!model.canAddGames)
                 }
             }
             .padding(.bottom, 35).frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -261,12 +262,10 @@ struct LauncherView: View {
     }
 
     private var launchButton: some View {
-        Button {
-            if let game = model.selected { model.launch(game) }
-        } label: { Label(model.text("Launch"), systemImage: "play.fill") }
+        Button(action: model.launchSelection) { Label(model.text("Launch"), systemImage: "play.fill") }
             .buttonStyle(ActionStyle(primary: true))
             .keyboardShortcut(.return, modifiers: [])
-            .disabled(model.scanning || model.selected?.executable == nil)
+            .disabled(!model.canLaunchSelection)
     }
 
     private var settings: some View {

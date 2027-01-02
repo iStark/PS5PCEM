@@ -90,8 +90,18 @@ final class Launcher: ObservableObject {
         games.filter { (section != .favorites || favorites.contains($0.id)) && $0.matches(search) }
     }
     var selected: Game? { visible.first { $0.id == selection } ?? visible.first }
+    var canAddGames: Bool { !scanning && !extracting }
+    var canLaunchSelection: Bool {
+        section != .settings && running == nil && !scanning && selected?.executable != nil && canLaunch
+    }
+
+    func launchSelection() {
+        guard canLaunchSelection, let game = selected else { return }
+        launch(game)
+    }
 
     func chooseGames() {
+        guard canAddGames else { return }
         let panel = NSOpenPanel()
         panel.canChooseDirectories = true
         panel.allowsMultipleSelection = true
